@@ -1,11 +1,19 @@
 import { prisma } from "../db";
 import { decryptToken } from "../crypto";
-import { evaluateCommentCondition, renderMessageTemplate, ConditionConfig } from "./matcher";
+import {
+  ActionConfig,
+  ConditionConfig,
+  evaluateCommentCondition,
+  pickPublicReplyMessage,
+  renderMessageTemplate,
+  resolveEffectiveAction,
+} from "./matcher";
 import { sendPrivateReply, sendCommentReply } from "../meta/api";
 import { classifyMetaError, type ClassifiedMetaError } from "../meta/errors";
 import {
   SIMULATED_DEMO_IG_USER_ID,
   getMetaApiVersion,
+  hasCommentsPermission,
   hasMessagingPermission,
   isLiveMetaEnabled,
   isMockOrDemoIdentifier,
@@ -43,6 +51,7 @@ export interface ExecutionResult {
   durationMs: number;
   timeline: ExecutionStepLog[];
   generatedMessage?: string;
+  generatedPublicReply?: string;
   responsePayload: Record<string, unknown>;
   errorMessage?: string;
 }
@@ -132,11 +141,20 @@ export async function executeWorkflow(input: ExecuteWorkflowInput): Promise<Exec
   }
 
   // Parse JSON configs
+  let triggerConfig: { type?: string; postId?: string | null; postIds?: string[] } = {};
   let conditionConfig: ConditionConfig = { matchType: "CONTAINS_ANY" };
-  let actionConfig: { type: string; template: string } = {
+  let actionConfig: ActionConfig = {
     type: "PRIVATE_REPLY",
+    dmEnabled: true,
     template: "Hey {{username}}! Thanks for your comment.",
+    publicReplyEnabled: true,
   };
+
+  try {
+    triggerConfig = JSON.parse(workflow.triggerConfig);
+  } catch {
+    // fallback default
+  }
 
   try {
     conditionConfig = JSON.parse(workflow.conditionConfig);
@@ -150,18 +168,20 @@ export async function executeWorkflow(input: ExecuteWorkflowInput): Promise<Exec
     // fallback default
   }
 
-  // Step 4: Condition Matching
+  // Step 4: Condition Matching (including multi-post scope & per-post custom rules)
   const matchResult = evaluateCommentCondition(
     input.event.text,
     input.event.postId,
     conditionConfig,
-    JSON.parse(workflow.triggerConfig).postId
+    triggerConfig.postId,
+    triggerConfig.postIds
   );
 
   if (!matchResult.matched) {
     recordStep("CONDITION_EVALUATED", "SKIPPED", `Condition not met: ${matchResult.reason}`, {
       matchType: conditionConfig.matchType,
       reason: matchResult.reason,
+      matchedPostRuleId: matchResult.matchedPostRuleId,
     });
     console.info("[Executor] Keyword/condition skipped", {
       workflowId: workflow.id,
@@ -172,7 +192,6 @@ export async function executeWorkflow(input: ExecuteWorkflowInput): Promise<Exec
 
     const durationMs = Date.now() - startTime;
 
-    // Persist skipped execution in DB
     const execution = await prisma.workflowExecution.create({
       data: {
         workflowId: workflow.id,
@@ -207,56 +226,132 @@ export async function executeWorkflow(input: ExecuteWorkflowInput): Promise<Exec
   recordStep("CONDITION_MATCHED", "SUCCESS", `Condition matched: ${matchResult.reason}`, {
     matchedKeyword: matchResult.matchedKeyword,
     matchType: conditionConfig.matchType,
+    matchedPostRuleId: matchResult.matchedPostRuleId,
   });
   console.info("[Executor] Keyword/condition matched", {
     workflowId: workflow.id,
     matched: true,
     matchType: conditionConfig.matchType,
     matchedKeyword: matchResult.matchedKeyword || null,
+    matchedPostRuleId: matchResult.matchedPostRuleId || null,
   });
 
-  // Step 5: Render Message Template
-  let messageText = renderMessageTemplate(actionConfig.template, {
-    username: input.event.username,
-    comment: input.event.text,
-  });
+  // Resolve effective DM & Public Comment Reply configuration (per-post rule or workflow defaults)
+  const effectiveAction = resolveEffectiveAction(
+    input.event.postId,
+    conditionConfig,
+    actionConfig
+  );
 
-  // Meta Instagram Messaging Rule: Max 1,000 characters per message
-  if (messageText.length > 1000) {
-    recordStep(
-      "MESSAGE_TRUNCATED",
-      "WARNING",
-      `Message length (${messageText.length}) exceeds Meta 1,000 character limit. Safely truncated to comply with API standards.`,
-      {
-        originalLength: messageText.length,
-        truncatedLength: 1000,
-      }
-    );
-    messageText = messageText.slice(0, 997) + "...";
+  // Step 5: Compose DM & Public Comment Replies
+  let messageText = "";
+  if (effectiveAction.dmEnabled) {
+    messageText = renderMessageTemplate(effectiveAction.dmTemplate, {
+      username: input.event.username,
+      comment: input.event.text,
+    });
+
+    if (messageText.length > 1000) {
+      recordStep(
+        "MESSAGE_TRUNCATED",
+        "WARNING",
+        `Message length (${messageText.length}) exceeds Meta 1,000 character limit. Safely truncated to comply with API standards.`,
+        {
+          originalLength: messageText.length,
+          truncatedLength: 1000,
+        }
+      );
+      messageText = messageText.slice(0, 997) + "...";
+    }
+
+    recordStep("MESSAGE_COMPOSED", "SUCCESS", "Generated private DM reply from template", {
+      characterCount: messageText.length,
+      renderedPreview: messageText.slice(0, 60) + (messageText.length > 60 ? "..." : ""),
+      usingPostRuleId: effectiveAction.usingPostRuleId,
+    });
+    console.info("[Executor] Message composed", {
+      workflowId: workflow.id,
+      characterCount: messageText.length,
+      actionType: actionConfig.type,
+      usingPostRuleId: effectiveAction.usingPostRuleId || null,
+    });
+  } else {
+    recordStep("MESSAGE_COMPOSED", "INFO", "Private DM disabled; public comment reply only mode", {
+      dmEnabled: false,
+      publicReplyEnabled: effectiveAction.publicReplyEnabled,
+    });
   }
 
-  recordStep("MESSAGE_COMPOSED", "SUCCESS", "Generated message from template with variable substitution", {
-    characterCount: messageText.length,
-    renderedPreview: messageText.slice(0, 60) + (messageText.length > 60 ? "..." : ""),
-  });
-  console.info("[Executor] Message composed", {
-    workflowId: workflow.id,
-    characterCount: messageText.length,
-    actionType: actionConfig.type,
-  });
+  const publicReplyText = effectiveAction.publicReplyEnabled
+    ? pickPublicReplyMessage(effectiveAction.publicReplyTemplates, undefined, {
+        username: input.event.username,
+        comment: input.event.text,
+      })
+    : undefined;
 
-  // Step 6: Policy Validation (Meta Rules)
-  // Check 7-day rule for private replies
-  if (input.event.createdTime) {
-    const ageInDays = (Date.now() - input.event.createdTime) / (1000 * 60 * 60 * 24);
-    if (ageInDays > 7) {
+  // Step 6: Policy Validation (Meta Rules) when Private DM is enabled
+  if (effectiveAction.dmEnabled) {
+    if (input.event.createdTime) {
+      const ageInDays = (Date.now() - input.event.createdTime) / (1000 * 60 * 60 * 24);
+      if (ageInDays > 7) {
+        recordStep(
+          "POLICY_CHECK",
+          "FAILED",
+          "Meta Policy Violation: Comment was created more than 7 days ago. Private replies outside 7-day window are prohibited.",
+          {
+            commentAgeDays: ageInDays.toFixed(1),
+            maxAllowedDays: 7,
+          }
+        );
+
+        const durationMs = Date.now() - startTime;
+        const execution = await prisma.workflowExecution.create({
+          data: {
+            workflowId: workflow.id,
+            triggerEventId: input.event.eventId || `evt_${input.event.commentId}`,
+            status: "UNSUPPORTED",
+            mode: input.mode,
+            inputPayload: JSON.stringify(input.event),
+            executionLogs: JSON.stringify(timeline),
+            durationMs,
+            errorMessage: "Comment is older than 7 days (Meta private reply window expired)",
+          },
+        });
+
+        return {
+          executionId: execution.id,
+          status: "UNSUPPORTED",
+          mode: input.mode,
+          workflowName: workflow.name,
+          durationMs,
+          timeline,
+          generatedMessage: messageText,
+          generatedPublicReply: publicReplyText,
+          responsePayload: {
+            error: "Outside 7-day window",
+            metaCode: 2534022,
+          },
+          errorMessage: "Comment is older than 7 days",
+        };
+      }
+    }
+
+    const existingReply = await prisma.messageLog.findFirst({
+      where: {
+        workspaceId: input.workspaceId,
+        commentId: input.event.commentId,
+        status: "SENT",
+      },
+    });
+
+    if (existingReply) {
       recordStep(
         "POLICY_CHECK",
         "FAILED",
-        "Meta Policy Violation: Comment was created more than 7 days ago. Private replies outside 7-day window are prohibited.",
+        "Meta Policy Violation: Comment has already received a private reply. Meta strictly allows 1 private reply per comment.",
         {
-          commentAgeDays: ageInDays.toFixed(1),
-          maxAllowedDays: 7,
+          existingReplyId: existingReply.metaMessageId || existingReply.id,
+          sentAt: existingReply.sentAt,
         }
       );
 
@@ -270,7 +365,7 @@ export async function executeWorkflow(input: ExecuteWorkflowInput): Promise<Exec
           inputPayload: JSON.stringify(input.event),
           executionLogs: JSON.stringify(timeline),
           durationMs,
-          errorMessage: "Comment is older than 7 days (Meta private reply window expired)",
+          errorMessage: "Comment has already received a private reply (#10900)",
         },
       });
 
@@ -282,70 +377,21 @@ export async function executeWorkflow(input: ExecuteWorkflowInput): Promise<Exec
         durationMs,
         timeline,
         generatedMessage: messageText,
+        generatedPublicReply: publicReplyText,
         responsePayload: {
-          error: "Outside 7-day window",
-          metaCode: 2534022,
+          error: "Comment already replied to",
+          metaCode: 10900,
         },
-        errorMessage: "Comment is older than 7 days",
+        errorMessage: "Comment has already received a private reply",
       };
     }
-  }
 
-  // Check 1-reply per comment deduplication in our message logs
-  const existingReply = await prisma.messageLog.findFirst({
-    where: {
-      workspaceId: input.workspaceId,
-      commentId: input.event.commentId,
-      status: "SENT",
-    },
-  });
-
-  if (existingReply) {
     recordStep(
-      "POLICY_CHECK",
-      "FAILED",
-      "Meta Policy Violation: Comment has already received a private reply. Meta strictly allows 1 private reply per comment.",
-      {
-        existingReplyId: existingReply.metaMessageId || existingReply.id,
-        sentAt: existingReply.sentAt,
-      }
+      "POLICY_VALIDATION",
+      "SUCCESS",
+      "Passed Meta Private Reply rules (within 7-day window, no duplicate reply detected)"
     );
-
-    const durationMs = Date.now() - startTime;
-    const execution = await prisma.workflowExecution.create({
-      data: {
-        workflowId: workflow.id,
-        triggerEventId: input.event.eventId || `evt_${input.event.commentId}`,
-        status: "UNSUPPORTED",
-        mode: input.mode,
-        inputPayload: JSON.stringify(input.event),
-        executionLogs: JSON.stringify(timeline),
-        durationMs,
-        errorMessage: "Comment has already received a private reply (#10900)",
-      },
-    });
-
-    return {
-      executionId: execution.id,
-      status: "UNSUPPORTED",
-      mode: input.mode,
-      workflowName: workflow.name,
-      durationMs,
-      timeline,
-      generatedMessage: messageText,
-      responsePayload: {
-        error: "Comment already replied to",
-        metaCode: 10900,
-      },
-      errorMessage: "Comment has already received a private reply",
-    };
   }
-
-  recordStep(
-    "POLICY_VALIDATION",
-    "SUCCESS",
-    "Passed Meta Private Reply rules (within 7-day window, no duplicate reply detected)"
-  );
 
   // Step 7: Action Execution (MOCK vs LIVE)
   let responsePayload: Record<string, unknown> = {};
@@ -354,40 +400,54 @@ export async function executeWorkflow(input: ExecuteWorkflowInput): Promise<Exec
   let createdMessageLogId: string | null = null;
 
   if (input.mode === "MOCK") {
-    // Guaranteed: NO network call to Meta API in Mock Mode
-    recordStep(
-      "DISPATCH_MOCK",
-      "SUCCESS",
-      "Simulated private reply delivery. No live network call made to Meta Graph API.",
-      {
-        mode: "MOCK_SIMULATION",
-        simulatedRecipient: input.event.commentId,
-        networkRequest: false,
-      }
-    );
+    if (effectiveAction.dmEnabled) {
+      recordStep(
+        "DISPATCH_MOCK",
+        "SUCCESS",
+        "Simulated private reply delivery. No live network call made to Meta Graph API.",
+        {
+          mode: "MOCK_SIMULATION",
+          simulatedRecipient: input.event.commentId,
+          networkRequest: false,
+          usingPostRuleId: effectiveAction.usingPostRuleId,
+        }
+      );
+    } else {
+      recordStep("DISPATCH_MOCK", "SKIPPED", "Private DM disabled in workflow configuration");
+    }
 
-    recordStep("PUBLIC_COMMENT_REPLY_MOCK", "SUCCESS", "Simulated public reply: Done! Sent you a DM 📩");
+    if (effectiveAction.publicReplyEnabled && publicReplyText) {
+      recordStep("PUBLIC_COMMENT_REPLY_MOCK", "SUCCESS", `Simulated public reply: ${publicReplyText}`, {
+        message: publicReplyText,
+      });
+    } else {
+      recordStep("PUBLIC_COMMENT_REPLY_MOCK", "SKIPPED", "Public comment reply disabled in workflow configuration");
+    }
+
     responsePayload = {
-      publicReply: { status: "SIMULATED", message: "Done! Sent you a DM 📩" },
+      publicReply:
+        effectiveAction.publicReplyEnabled && publicReplyText
+          ? { status: "SIMULATED", message: publicReplyText }
+          : { status: "DISABLED" },
       mode: "MOCK",
       status: "SUCCESS",
       workflow: workflow.name,
       matched: true,
-      action: "PRIVATE_REPLY_SIMULATION",
+      usingPostRuleId: effectiveAction.usingPostRuleId,
+      action: effectiveAction.dmEnabled ? "PRIVATE_REPLY_SIMULATION" : "PUBLIC_COMMENT_SIMULATION",
       recipient: {
         comment_id: input.event.commentId,
         username: input.event.username,
       },
-      message: messageText,
+      message: effectiveAction.dmEnabled ? messageText : undefined,
       networkRequest: false,
       simulatedAt: new Date().toISOString(),
     };
   } else {
-    // LIVE MODE: Strict separation — validate real Meta resource IDs and account before calling Meta Graph API
+    // LIVE MODE: Strict validation and Meta Graph API dispatch
     const apiVersion = getMetaApiVersion();
     let account = workflow.connectedAccount;
 
-    // If workflow is unlinked or tied to the seeded simulated account, resolve the workspace's active real account
     if (
       (!account || account.igUserId === SIMULATED_DEMO_IG_USER_ID || !account.isActive) &&
       typeof prisma.connectedAccount?.findFirst === "function"
@@ -437,6 +497,14 @@ export async function executeWorkflow(input: ExecuteWorkflowInput): Promise<Exec
       };
     };
 
+    const scopeList =
+      account && typeof account.scopes === "string"
+        ? account.scopes
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
+
     if (
       isMockOrDemoIdentifier(input.event.commentId) ||
       !isValidMetaResourceId(input.event.commentId)
@@ -483,38 +551,27 @@ export async function executeWorkflow(input: ExecuteWorkflowInput): Promise<Exec
         "Open Connect Meta and click Verify Permissions & Refresh."
       );
     } else if (
-      typeof account.scopes === "string" &&
-      account.scopes.trim().length > 0 &&
-      !hasMessagingPermission(
-        account.scopes
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean)
-      )
+      effectiveAction.dmEnabled &&
+      scopeList.length > 0 &&
+      !hasMessagingPermission(scopeList)
     ) {
       failLiveValidation(
         "MISSING_PERMISSIONS",
         "Missing Meta API Permissions: Connected account lacks instagram_business_manage_messages / instagram_manage_messages permission.",
         "Regenerate your Meta token with messaging permissions granted and reconnect the account."
       );
-    } else {
-      recordStep(
-        "DISPATCH_LIVE",
-        "INFO",
-        `Dispatching live private reply via Meta Graph API ${apiVersion}...`,
-        {
-          igUserId: account.igUserId,
-          igUsername: account.igUsername,
-          commentId: input.event.commentId,
-        }
+    } else if (
+      !effectiveAction.dmEnabled &&
+      effectiveAction.publicReplyEnabled &&
+      scopeList.length > 0 &&
+      !hasCommentsPermission(scopeList)
+    ) {
+      failLiveValidation(
+        "MISSING_PERMISSIONS",
+        "Missing Meta API Permissions: Connected account lacks instagram_business_manage_comments / instagram_manage_comments permission.",
+        "Regenerate your Meta token with comment management permissions granted and reconnect the account."
       );
-      console.info("[Executor] Meta API dispatch", {
-        workflowId: workflow.id,
-        igUserId: account.igUserId,
-        commentId: input.event.commentId,
-        apiVersion,
-      });
-
+    } else {
       try {
         const decryptedToken = decryptToken(
           account.encryptedAccessToken,
@@ -522,77 +579,116 @@ export async function executeWorkflow(input: ExecuteWorkflowInput): Promise<Exec
           account.authTag
         );
 
-        const metaResponse = await sendPrivateReply(
-          account.igUserId,
-          input.event.commentId,
-          messageText,
-          decryptedToken
-        );
-
-        recordStep("DISPATCH_LIVE", "SUCCESS", "Meta Graph API confirmed message delivery", {
-          recipientId: metaResponse.recipient_id,
-          metaMessageId: metaResponse.message_id,
-        });
-        console.info("[Executor] Meta API response success", {
-          workflowId: workflow.id,
-          igUserId: account.igUserId,
-          commentId: input.event.commentId,
-          metaMessageId: metaResponse.message_id,
-        });
-
         responsePayload = {
           mode: "LIVE",
           status: "SUCCESS",
-          metaMessageId: metaResponse.message_id,
-          recipientId: metaResponse.recipient_id,
           accountUsername: account.igUsername,
+          usingPostRuleId: effectiveAction.usingPostRuleId,
         };
 
-        // Record message log
-        const messageLog = await prisma.messageLog.create({
-          data: {
-            workspaceId: input.workspaceId,
-            workflowExecutionId: undefined, // updated after execution creation below
-            recipientId: metaResponse.recipient_id,
-            commentId: input.event.commentId,
-            messageType: "PRIVATE_REPLY",
-            messageContent: messageText,
-            metaMessageId: metaResponse.message_id,
-            status: "SENT",
-          },
-        });
-        createdMessageLogId = messageLog.id;
-
-        // A failed public acknowledgement must not turn a delivered DM into a failed DM.
-        try {
-          const publicReply = await sendCommentReply(
-            input.event.commentId,
-            "Done! Sent you a DM 📩",
-            decryptedToken
-          );
-          responsePayload.publicReply = { status: "SUCCESS", commentId: publicReply.id };
-          recordStep("PUBLIC_COMMENT_REPLY", "SUCCESS", "Posted: Done! Sent you a DM 📩", {
-            commentId: publicReply.id,
-          });
-        } catch (pubErr: unknown) {
-          const pubClassified =
-            typeof pubErr === "object" && pubErr !== null && "title" in pubErr
-              ? (pubErr as ClassifiedMetaError)
-              : classifyMetaError(pubErr);
-          responsePayload.publicReply = {
-            status: "FAILED",
-            error: `${pubClassified.title}: ${pubClassified.description}`,
-          };
+        if (effectiveAction.dmEnabled) {
           recordStep(
-            "PUBLIC_COMMENT_REPLY",
-            "WARNING",
-            "DM sent, but the public comment reply failed. Check Instagram comment permissions and restrictions.",
+            "DISPATCH_LIVE",
+            "INFO",
+            `Dispatching live private reply via Meta Graph API ${apiVersion}...`,
             {
-              category: pubClassified.category,
-              rawCode: pubClassified.rawCode,
-              rawSubcode: pubClassified.rawSubcode,
+              igUserId: account.igUserId,
+              igUsername: account.igUsername,
+              commentId: input.event.commentId,
+              usingPostRuleId: effectiveAction.usingPostRuleId,
             }
           );
+          console.info("[Executor] Meta API dispatch", {
+            workflowId: workflow.id,
+            igUserId: account.igUserId,
+            commentId: input.event.commentId,
+            apiVersion,
+          });
+
+          const metaResponse = await sendPrivateReply(
+            account.igUserId,
+            input.event.commentId,
+            messageText,
+            decryptedToken
+          );
+
+          recordStep("DISPATCH_LIVE", "SUCCESS", "Meta Graph API confirmed message delivery", {
+            recipientId: metaResponse.recipient_id,
+            metaMessageId: metaResponse.message_id,
+          });
+          console.info("[Executor] Meta API response success", {
+            workflowId: workflow.id,
+            igUserId: account.igUserId,
+            commentId: input.event.commentId,
+            metaMessageId: metaResponse.message_id,
+          });
+
+          responsePayload.metaMessageId = metaResponse.message_id;
+          responsePayload.recipientId = metaResponse.recipient_id;
+
+          const messageLog = await prisma.messageLog.create({
+            data: {
+              workspaceId: input.workspaceId,
+              workflowExecutionId: undefined,
+              recipientId: metaResponse.recipient_id,
+              commentId: input.event.commentId,
+              messageType: "PRIVATE_REPLY",
+              messageContent: messageText,
+              metaMessageId: metaResponse.message_id,
+              status: "SENT",
+            },
+          });
+          createdMessageLogId = messageLog.id;
+        } else {
+          recordStep("DISPATCH_LIVE", "SKIPPED", "Private DM disabled in workflow configuration");
+        }
+
+        // Public Comment Reply (either after DM success, or standalone if DM is disabled)
+        if (effectiveAction.publicReplyEnabled && publicReplyText) {
+          try {
+            const publicReply = await sendCommentReply(
+              input.event.commentId,
+              publicReplyText,
+              decryptedToken
+            );
+            responsePayload.publicReply = {
+              status: "SUCCESS",
+              commentId: publicReply.id,
+              message: publicReplyText,
+            };
+            recordStep("PUBLIC_COMMENT_REPLY", "SUCCESS", `Posted: ${publicReplyText}`, {
+              commentId: publicReply.id,
+              message: publicReplyText,
+            });
+          } catch (pubErr: unknown) {
+            const pubClassified =
+              typeof pubErr === "object" && pubErr !== null && "title" in pubErr
+                ? (pubErr as ClassifiedMetaError)
+                : classifyMetaError(pubErr);
+
+            // If DM was disabled and public reply was the sole action, treat public reply failure as FAILED
+            if (!effectiveAction.dmEnabled) {
+              throw pubErr;
+            }
+
+            responsePayload.publicReply = {
+              status: "FAILED",
+              error: `${pubClassified.title}: ${pubClassified.description}`,
+            };
+            recordStep(
+              "PUBLIC_COMMENT_REPLY",
+              "WARNING",
+              "DM sent, but the public comment reply failed. Check Instagram comment permissions and restrictions.",
+              {
+                category: pubClassified.category,
+                rawCode: pubClassified.rawCode,
+                rawSubcode: pubClassified.rawSubcode,
+              }
+            );
+          }
+        } else {
+          responsePayload.publicReply = { status: "DISABLED" };
+          recordStep("PUBLIC_COMMENT_REPLY", "SKIPPED", "Public comment reply disabled in workflow configuration");
         }
       } catch (err: unknown) {
         executionStatus = "FAILED";
@@ -656,7 +752,6 @@ export async function executeWorkflow(input: ExecuteWorkflowInput): Promise<Exec
 
   const durationMs = Date.now() - startTime;
 
-  // Persist execution log in DB
   const execution = await prisma.workflowExecution.create({
     data: {
       workflowId: workflow.id,
@@ -675,7 +770,6 @@ export async function executeWorkflow(input: ExecuteWorkflowInput): Promise<Exec
     },
   });
 
-  // Link message log with the newly created execution record
   if (createdMessageLogId) {
     await prisma.messageLog
       .update({
@@ -692,7 +786,8 @@ export async function executeWorkflow(input: ExecuteWorkflowInput): Promise<Exec
     workflowName: workflow.name,
     durationMs,
     timeline,
-    generatedMessage: messageText,
+    generatedMessage: effectiveAction.dmEnabled ? messageText : undefined,
+    generatedPublicReply: publicReplyText,
     responsePayload,
     errorMessage,
   };

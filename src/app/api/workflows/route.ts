@@ -1,35 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { getCurrentUser, getOrCreateDemoSession } from "@/lib/auth";
+import { WorkflowSchema } from "@/lib/workflow-schema";
 import { z } from "zod";
-
-const WorkflowSchema = z.object({
-  name: z.string().min(1, "Name is required"),
-  description: z.string().optional(),
-  isActive: z.boolean().default(true),
-  triggerConfig: z.object({
-    type: z.literal("COMMENT_RECEIVED").default("COMMENT_RECEIVED"),
-    postId: z.string().nullable().optional(),
-  }),
-  conditionConfig: z.object({
-    matchType: z.enum([
-      "ANY_COMMENT",
-      "CONTAINS_ANY",
-      "CONTAINS_ALL",
-      "EXACT_MATCH",
-      "STARTS_WITH",
-      "REGEX",
-    ]),
-    keywords: z.array(z.string()).default([]),
-    excludedKeywords: z.array(z.string()).default([]),
-    caseSensitive: z.boolean().default(false),
-    postId: z.string().nullable().optional(),
-  }),
-  actionConfig: z.object({
-    type: z.enum(["PRIVATE_REPLY", "DIRECT_MESSAGE"]).default("PRIVATE_REPLY"),
-    template: z.string().min(1, "Message template cannot be empty"),
-  }),
-});
 
 export async function GET() {
   try {

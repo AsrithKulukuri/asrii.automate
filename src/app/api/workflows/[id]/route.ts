@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { getCurrentUser, getOrCreateDemoSession } from "@/lib/auth";
+import { WorkflowSchema } from "@/lib/workflow-schema";
+import { z } from "zod";
 
 export async function GET(
   _request: NextRequest,
@@ -43,6 +45,9 @@ export async function GET(
       },
     });
   } catch (error) {
+    if (error instanceof z.ZodError) {
+      return NextResponse.json({ error: error.issues[0]?.message || "Validation error" }, { status: 400 });
+    }
     return NextResponse.json({ error: (error as Error).message }, { status: 500 });
   }
 }
@@ -64,16 +69,47 @@ export async function PUT(
       return NextResponse.json({ error: "Workflow not found" }, { status: 404 });
     }
 
+    // Validate full payload when editing config objects; allow partial isActive toggle updates
+    let validatedData: {
+      name: string;
+      description: string | null | undefined;
+      isActive: boolean;
+      triggerConfig: string;
+      conditionConfig: string;
+      actionConfig: string;
+    };
+
+    if (body.triggerConfig || body.conditionConfig || body.actionConfig) {
+      const parsed = WorkflowSchema.parse({
+        name: body.name ?? existing.name,
+        description: body.description ?? existing.description ?? undefined,
+        isActive: body.isActive ?? existing.isActive,
+        triggerConfig: body.triggerConfig ?? JSON.parse(existing.triggerConfig),
+        conditionConfig: body.conditionConfig ?? JSON.parse(existing.conditionConfig),
+        actionConfig: body.actionConfig ?? JSON.parse(existing.actionConfig),
+      });
+      validatedData = {
+        name: parsed.name,
+        description: parsed.description,
+        isActive: parsed.isActive,
+        triggerConfig: JSON.stringify(parsed.triggerConfig),
+        conditionConfig: JSON.stringify(parsed.conditionConfig),
+        actionConfig: JSON.stringify(parsed.actionConfig),
+      };
+    } else {
+      validatedData = {
+        name: body.name !== undefined ? String(body.name) : existing.name,
+        description: body.description !== undefined ? body.description : existing.description,
+        isActive: body.isActive !== undefined ? Boolean(body.isActive) : existing.isActive,
+        triggerConfig: existing.triggerConfig,
+        conditionConfig: existing.conditionConfig,
+        actionConfig: existing.actionConfig,
+      };
+    }
+
     const updated = await prisma.workflow.update({
       where: { id },
-      data: {
-        name: body.name !== undefined ? body.name : existing.name,
-        description: body.description !== undefined ? body.description : existing.description,
-        isActive: body.isActive !== undefined ? body.isActive : existing.isActive,
-        triggerConfig: body.triggerConfig ? JSON.stringify(body.triggerConfig) : existing.triggerConfig,
-        conditionConfig: body.conditionConfig ? JSON.stringify(body.conditionConfig) : existing.conditionConfig,
-        actionConfig: body.actionConfig ? JSON.stringify(body.actionConfig) : existing.actionConfig,
-      },
+      data: validatedData,
     });
 
     await prisma.auditLog.create({
@@ -96,6 +132,9 @@ export async function PUT(
       },
     });
   } catch (error) {
+    if (error instanceof z.ZodError) {
+      return NextResponse.json({ error: error.issues[0]?.message || "Validation error" }, { status: 400 });
+    }
     return NextResponse.json({ error: (error as Error).message }, { status: 500 });
   }
 }
@@ -124,6 +163,9 @@ export async function DELETE(
 
     return NextResponse.json({ success: true });
   } catch (error) {
+    if (error instanceof z.ZodError) {
+      return NextResponse.json({ error: error.issues[0]?.message || "Validation error" }, { status: 400 });
+    }
     return NextResponse.json({ error: (error as Error).message }, { status: 500 });
   }
 }

@@ -171,8 +171,27 @@ export default function WorkflowsPage() {
           </Card>
         ) : (
           filteredWorkflows.map((workflow) => {
-            let conditionConfig: { matchType?: string; keywords?: string[] } = {};
-            let actionConfig: { template?: string } = {};
+            let triggerConfig: { postId?: string | null; postIds?: string[] } = {};
+            let conditionConfig: {
+              matchType?: string;
+              keywords?: string[];
+              caseSensitive?: boolean;
+              postId?: string | null;
+              postIds?: string[];
+              postRules?: Array<{ postId: string; enabled?: boolean }>;
+            } = {};
+            let actionConfig: {
+              dmEnabled?: boolean;
+              template?: string;
+              publicReplyEnabled?: boolean;
+              publicReplyTemplate?: string;
+              publicReplyTemplates?: string[];
+            } = {};
+            try {
+              triggerConfig = JSON.parse(workflow.triggerConfig);
+            } catch {
+              // fallback
+            }
             try {
               conditionConfig = JSON.parse(workflow.conditionConfig);
             } catch {
@@ -184,6 +203,26 @@ export default function WorkflowsPage() {
               // fallback
             }
 
+            const targetPostIds = Array.from(
+              new Set(
+                [
+                  ...(triggerConfig.postIds || []),
+                  ...(conditionConfig.postIds || []),
+                  ...(triggerConfig.postId ? [triggerConfig.postId] : []),
+                  ...(conditionConfig.postId ? [conditionConfig.postId] : []),
+                ].filter(Boolean)
+              )
+            );
+            const customRuleCount = (conditionConfig.postRules || []).filter(
+              (r) => r && r.enabled !== false
+            ).length;
+            const dmEnabled = actionConfig.dmEnabled !== false;
+            const publicReplyEnabled = actionConfig.publicReplyEnabled !== false;
+            const publicPreview =
+              actionConfig.publicReplyTemplates?.[0] ||
+              actionConfig.publicReplyTemplate ||
+              "Done! Sent you a DM 📩";
+
             return (
               <Card
                 key={workflow.id}
@@ -191,7 +230,7 @@ export default function WorkflowsPage() {
               >
                 <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
                   <div className="space-y-2 flex-1">
-                    <div className="flex items-center gap-3">
+                    <div className="flex flex-wrap items-center gap-2.5">
                       <h2 className="text-sm font-semibold text-[#F5F5F5]">
                         {workflow.name}
                       </h2>
@@ -204,6 +243,13 @@ export default function WorkflowsPage() {
                           {workflow.isActive ? "Active" : "Paused"}
                         </Badge>
                       </button>
+                      {dmEnabled && <Badge variant="live" size="sm">DM Reply</Badge>}
+                      {publicReplyEnabled && <Badge variant="mock" size="sm">Comment Reply</Badge>}
+                      {customRuleCount > 0 && (
+                        <Badge variant="success" size="sm">
+                          {customRuleCount} Custom Post Rule{customRuleCount > 1 ? "s" : ""}
+                        </Badge>
+                      )}
                     </div>
 
                     {workflow.description && (
@@ -215,7 +261,12 @@ export default function WorkflowsPage() {
                     <div className="flex flex-wrap items-center gap-x-4 gap-y-2 pt-1">
                       <div className="flex items-center gap-1.5 text-xs text-[#737373]">
                         <span className="w-1.5 h-1.5 rounded-full bg-[#525252]" />
-                        <span>Trigger: Instagram Comment</span>
+                        <span>
+                          Target:{" "}
+                          {targetPostIds.length === 0
+                            ? "All Posts & Reels"
+                            : `${targetPostIds.length} Selected Post${targetPostIds.length > 1 ? "s/Reels" : "/Reel"}`}
+                        </span>
                       </div>
 
                       <div className="flex items-center gap-1 text-[#A3A3A3] font-mono text-[11px]">
@@ -223,6 +274,9 @@ export default function WorkflowsPage() {
                         <span className="text-[#F5F5F5]">
                           {conditionConfig.matchType || "CONTAINS_ANY"}
                         </span>
+                        {conditionConfig.caseSensitive && (
+                          <span className="text-[#F59E0B]">(Aa)</span>
+                        )}
                         {conditionConfig.keywords && conditionConfig.keywords.length > 0 && (
                           <span className="text-[#737373]">
                             [{conditionConfig.keywords.slice(0, 3).join(", ")}
@@ -232,14 +286,24 @@ export default function WorkflowsPage() {
                       </div>
                     </div>
 
-                    {actionConfig.template && (
-                      <div className="text-[11px] text-[#737373] flex items-center gap-1.5 pt-1">
-                        <MessageSquare className="w-3 h-3 text-[#525252]" />
-                        <span className="truncate max-w-lg italic">
-                          &quot;{actionConfig.template}&quot;
-                        </span>
-                      </div>
-                    )}
+                    <div className="space-y-1 pt-1">
+                      {dmEnabled && actionConfig.template && (
+                        <div className="text-[11px] text-[#737373] flex items-center gap-1.5">
+                          <span className="font-mono text-[#34D399] shrink-0">DM:</span>
+                          <span className="truncate max-w-lg italic">
+                            &quot;{actionConfig.template}&quot;
+                          </span>
+                        </div>
+                      )}
+                      {publicReplyEnabled && (
+                        <div className="text-[11px] text-[#737373] flex items-center gap-1.5">
+                          <MessageSquare className="w-3 h-3 text-[#60A5FA] shrink-0" />
+                          <span className="truncate max-w-lg italic">
+                            &quot;{publicPreview}&quot;
+                          </span>
+                        </div>
+                      )}
+                    </div>
                   </div>
 
                   <div className="flex items-center gap-2 pt-2 lg:pt-0 border-t lg:border-t-0 border-[#1F1F1F]">

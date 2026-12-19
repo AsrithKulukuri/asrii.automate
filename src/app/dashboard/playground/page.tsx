@@ -16,7 +16,10 @@ import {
   ChevronUp,
   CheckCircle2,
   AlertTriangle,
+  Film,
+  RefreshCw,
 } from "lucide-react";
+import type { InstagramCommentItem, InstagramMediaItem } from "@/lib/meta/types";
 
 interface WorkflowOption {
   id: string;
@@ -40,6 +43,7 @@ interface TestResult {
   durationMs: number;
   timeline: StepLog[];
   generatedMessage?: string;
+  generatedPublicReply?: string;
   responsePayload: Record<string, unknown>;
   errorMessage?: string;
 }
@@ -89,6 +93,12 @@ function PlaygroundContent() {
   const [isRunning, setIsRunning] = useState(false);
   const [result, setResult] = useState<TestResult | null>(null);
   const [expandedSteps, setExpandedSteps] = useState<Record<number, boolean>>({});
+
+  // Real Post & Comment Quick-Loader
+  const [loadedMedia, setLoadedMedia] = useState<InstagramMediaItem[]>([]);
+  const [loadedComments, setLoadedComments] = useState<InstagramCommentItem[]>([]);
+  const [isLoadingMedia, setIsLoadingMedia] = useState(false);
+  const [isLoadingComments, setIsLoadingComments] = useState(false);
 
   useEffect(() => {
     async function loadData() {
@@ -227,6 +237,45 @@ function PlaygroundContent() {
 
   const toggleStepExpand = (index: number) => {
     setExpandedSteps((prev) => ({ ...prev, [index]: !prev[index] }));
+  };
+
+  const loadAccountMediaForTesting = async () => {
+    setIsLoadingMedia(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/meta/media?limit=15");
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to load Posts & Reels");
+      setLoadedMedia(Array.isArray(data.media) ? data.media : []);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load media");
+    } finally {
+      setIsLoadingMedia(false);
+    }
+  };
+
+  const selectRealMediaForTest = async (mediaId: string) => {
+    if (!mediaId) return;
+    setPostId(mediaId);
+    setLoadedComments([]);
+    setIsLoadingComments(true);
+    try {
+      const res = await fetch(`/api/meta/media?commentsFor=${encodeURIComponent(mediaId)}`);
+      const data = await res.json();
+      if (res.ok && Array.isArray(data.comments)) {
+        setLoadedComments(data.comments);
+      }
+    } catch {
+      // ignore optional comment preview error
+    } finally {
+      setIsLoadingComments(false);
+    }
+  };
+
+  const applyRealCommentForTest = (c: InstagramCommentItem) => {
+    setCommentId(c.id);
+    setUsername(c.username);
+    setCommentText(c.text);
   };
 
   return (
@@ -379,6 +428,68 @@ function PlaygroundContent() {
                   ))}
                 </select>
               </div>
+
+              {/* Real Post/Reel & Comment Quick Loader */}
+              {metaState?.connected && (
+                <div className="p-3 rounded-lg bg-[#0E0E0E] border border-[#222222] space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-mono text-[#A3A3A3] flex items-center gap-1.5">
+                      <Film className="w-3.5 h-3.5 text-[#34D399]" />
+                      Load Real Post / Reel from @{metaState.account?.igUsername}
+                    </span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      isLoading={isLoadingMedia}
+                      onClick={loadAccountMediaForTesting}
+                      leftIcon={<RefreshCw className="w-3 h-3" />}
+                    >
+                      {loadedMedia.length > 0 ? "Reload" : "Load Media"}
+                    </Button>
+                  </div>
+
+                  {loadedMedia.length > 0 && (
+                    <select
+                      value={loadedMedia.some((m) => m.id === postId) ? postId : ""}
+                      onChange={(e) => selectRealMediaForTest(e.target.value)}
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-[#0A0A0A] border border-[#2B2B2B] text-xs text-[#F5F5F5] focus:outline-none focus:border-[#34D399]"
+                    >
+                      <option value="">Select a Post or Reel to fill Post ID...</option>
+                      {loadedMedia.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          [{m.media_product_type === "REELS" ? "REEL" : "POST"}]{" "}
+                          {m.caption ? m.caption.replace(/\s+/g, " ").slice(0, 42) : m.id} (💬 {m.comments_count ?? 0})
+                        </option>
+                      ))}
+                    </select>
+                  )}
+
+                  {isLoadingComments && (
+                    <div className="text-[11px] font-mono text-[#737373]">Loading recent comments...</div>
+                  )}
+
+                  {loadedComments.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="text-[10px] font-mono uppercase text-[#737373]">
+                        Click a real comment to auto-fill Comment ID &amp; Text:
+                      </div>
+                      <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                        {loadedComments.map((c) => (
+                          <button
+                            key={c.id}
+                            type="button"
+                            onClick={() => applyRealCommentForTest(c)}
+                            className="px-2 py-1 rounded bg-[#161616] border border-[#2B2B2B] hover:border-[#34D399] text-[11px] text-[#E5E5E5] text-left truncate max-w-full"
+                          >
+                            <span className="font-mono text-[#34D399]">@{c.username}</span>: &quot;{c.text.slice(0, 32)}&quot;
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Comment Text */}
               <div>
@@ -573,15 +684,29 @@ function PlaygroundContent() {
                     </div>
                   </div>
 
-                  {/* Generated Message Preview */}
-                  {result.generatedMessage && (
-                    <div className="p-4 rounded-lg bg-[#141414] border border-[#222222] space-y-1.5">
-                      <span className="text-[11px] uppercase tracking-wider text-[#34D399] font-mono block">
-                        Prepared Official Private Reply
-                      </span>
-                      <p className="text-xs text-[#F5F5F5] italic leading-relaxed">
-                        &quot;{result.generatedMessage}&quot;
-                      </p>
+                  {/* Generated Message Previews (DM + Public Comment) */}
+                  {(result.generatedMessage || result.generatedPublicReply) && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      {result.generatedMessage && (
+                        <div className="p-4 rounded-lg bg-[#141414] border border-[#222222] space-y-1.5">
+                          <span className="text-[11px] uppercase tracking-wider text-[#34D399] font-mono block">
+                            Prepared Private DM Reply
+                          </span>
+                          <p className="text-xs text-[#F5F5F5] italic leading-relaxed">
+                            &quot;{result.generatedMessage}&quot;
+                          </p>
+                        </div>
+                      )}
+                      {result.generatedPublicReply && (
+                        <div className="p-4 rounded-lg bg-[#141414] border border-[#222222] space-y-1.5">
+                          <span className="text-[11px] uppercase tracking-wider text-[#60A5FA] font-mono block">
+                            Prepared Public Comment Reply
+                          </span>
+                          <p className="text-xs text-[#F5F5F5] italic leading-relaxed">
+                            &quot;{result.generatedPublicReply}&quot;
+                          </p>
+                        </div>
+                      )}
                     </div>
                   )}
 

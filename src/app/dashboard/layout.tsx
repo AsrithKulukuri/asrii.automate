@@ -1,6 +1,7 @@
 import { getCurrentUser, getOrCreateDemoSession } from "@/lib/auth";
 import { prisma } from "@/lib/db";
 import { DashboardShell } from "@/components/layout/DashboardShell";
+import { getMetaApiVersion } from "@/lib/meta/config";
 
 export default async function DashboardLayout({
   children,
@@ -8,6 +9,7 @@ export default async function DashboardLayout({
   children: React.ReactNode;
 }) {
   let user = await getCurrentUser();
+  const apiVersion = getMetaApiVersion();
 
   // If not logged in, auto-provision developer demo session for friction-free local dev
   if (!user) {
@@ -40,7 +42,7 @@ export default async function DashboardLayout({
   }
 
   return (
-    <DashboardShell user={user} connectedAccount={account}>
+    <DashboardShell user={user} connectedAccount={account} apiVersion={apiVersion}>
       {children}
     </DashboardShell>
   );

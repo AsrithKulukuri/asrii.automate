@@ -37,6 +37,27 @@ export interface InstagramAccountInfo {
   pageAccessToken?: string;
 }
 
+export interface InstagramMediaItem {
+  id: string;
+  caption?: string;
+  media_type: "IMAGE" | "VIDEO" | "CAROUSEL_ALBUM" | string;
+  media_product_type?: "REELS" | "FEED" | "AD" | "STORY" | string;
+  media_url?: string;
+  thumbnail_url?: string;
+  permalink?: string;
+  timestamp?: string;
+  comments_count?: number;
+  like_count?: number;
+}
+
+export interface InstagramCommentItem {
+  id: string;
+  text: string;
+  username: string;
+  fromId?: string;
+  timestamp?: string;
+}
+
 export interface FacebookPageAccount {
   id: string;
   name: string;

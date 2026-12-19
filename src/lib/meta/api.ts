@@ -2,6 +2,8 @@ import {
   MetaDebugTokenResponse,
   MetaOAuthResponse,
   InstagramAccountInfo,
+  InstagramMediaItem,
+  InstagramCommentItem,
   MetaSendMessageResponse,
   MetaApiErrorResponse,
   MetaPrivateReplyRequest,
@@ -862,5 +864,99 @@ export async function sendCommentReply(
       ...classified,
       originalError: error,
     };
+  }
+}
+
+/**
+ * Fetches Posts and Reels belonging to the connected Instagram Professional account.
+ */
+export async function fetchInstagramMedia(
+  igUserId: string,
+  accessToken: string,
+  options: { after?: string; limit?: number } = {}
+): Promise<{ media: InstagramMediaItem[]; nextCursor: string | null }> {
+  if (!igUserId || !accessToken) {
+    throw new Error("Instagram Account ID and access token are required to load media");
+  }
+
+  const provider = detectTokenProvider(accessToken);
+  const limit = Math.min(Math.max(options.limit || 24, 1), 50);
+  const params = new URLSearchParams({
+    fields:
+      "id,caption,media_type,media_product_type,media_url,thumbnail_url,permalink,timestamp,comments_count,like_count",
+    limit: String(limit),
+  });
+  if (options.after) {
+    params.set("after", options.after);
+  }
+
+  try {
+    const res = await graphFetch<{
+      data?: InstagramMediaItem[];
+      paging?: { cursors?: { after?: string }; next?: string };
+    }>(
+      `/${encodeURIComponent(igUserId)}/media?${params.toString()}`,
+      {
+        method: "GET",
+        headers: { Authorization: `Bearer ${accessToken}` },
+      },
+      { provider }
+    );
+
+    return {
+      media: Array.isArray(res?.data) ? res.data : [],
+      nextCursor: res?.paging?.next ? res?.paging?.cursors?.after || null : null,
+    };
+  } catch (error) {
+    const classified = classifyMetaError(error);
+    throw new Error(`${classified.title}: ${classified.description}`);
+  }
+}
+
+/**
+ * Fetches recent comments on a specific Instagram Post or Reel.
+ */
+export async function fetchMediaComments(
+  mediaId: string,
+  accessToken: string,
+  options: { limit?: number } = {}
+): Promise<InstagramCommentItem[]> {
+  if (!mediaId || !accessToken) {
+    throw new Error("Media ID and access token are required to load comments");
+  }
+
+  const provider = detectTokenProvider(accessToken);
+  const limit = Math.min(Math.max(options.limit || 20, 1), 50);
+
+  try {
+    const res = await graphFetch<{
+      data?: Array<{
+        id: string;
+        text?: string;
+        username?: string;
+        timestamp?: string;
+        from?: { id?: string; username?: string };
+      }>;
+    }>(
+      `/${encodeURIComponent(mediaId)}/comments?fields=id,text,username,timestamp,from&limit=${limit}`,
+      {
+        method: "GET",
+        headers: { Authorization: `Bearer ${accessToken}` },
+      },
+      { provider }
+    );
+
+    return (res?.data || [])
+      .filter((c) => Boolean(c.id && c.text))
+      .map((c) => ({
+        id: String(c.id),
+        text: String(c.text || ""),
+        username: c.username || c.from?.username || "instagram_user",
+        fromId: c.from?.id ? String(c.from.id) : undefined,
+        timestamp: c.timestamp,
+      }));
+  } catch (error) {
+    const classified = classifyMetaError(error);
+    throw new Error(`${classified.title}: ${classified.description}`);
   }
 }

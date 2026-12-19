@@ -34,6 +34,7 @@ interface DashboardShellProps {
     healthStatus: string;
     isDeveloperToken: boolean;
   } | null;
+  apiVersion?: string;
 }
 
 const navItems = [
@@ -45,7 +46,12 @@ const navItems = [
   { label: "Settings", href: "/dashboard/settings", icon: Settings },
 ];
 
-export function DashboardShell({ children, user, connectedAccount }: DashboardShellProps) {
+export function DashboardShell({
+  children,
+  user,
+  connectedAccount,
+  apiVersion = "v21.0",
+}: DashboardShellProps) {
   const pathname = usePathname();
   const router = useRouter();
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -174,7 +180,7 @@ export function DashboardShell({ children, user, connectedAccount }: DashboardSh
                 </Badge>
               </div>
               <div className="flex items-center justify-between text-[11px] text-[#737373]">
-                <span>Official v21.0</span>
+                <span>Official {apiVersion}</span>
                 <Link
                   href="/dashboard/connect"
                   className="text-[#A3A3A3] hover:text-[#F5F5F5] flex items-center gap-0.5"
@@ -238,7 +244,7 @@ export function DashboardShell({ children, user, connectedAccount }: DashboardSh
             </button>
             <div className="flex items-center gap-2 text-xs font-mono text-[#737373]">
               <ShieldCheck className="w-3.5 h-3.5 text-[#34D399]" />
-              <span className="hidden sm:inline">Meta Graph API v21.0</span>
+              <span className="hidden sm:inline">Meta Graph API {apiVersion}</span>
               <span className="text-[#333333]">|</span>
               <span className="text-[#A3A3A3]">AES-256-GCM Secure</span>
             </div>
