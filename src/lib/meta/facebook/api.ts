@@ -151,8 +151,9 @@ export async function verifyFacebookPageAccessToken(
     hasExpectedPageId: Boolean(options.expectedPageId?.trim()),
   });
 
-  // 1. Optional debug_token inspection (strictly checks validity, expiry, and rejects User tokens)
+  // 1. Optional debug_token inspection (strictly checks validity, expiry, ownership, and rejects User tokens)
   let expiresAt: Date | null = null;
+  let debugProfileId: string | undefined;
   if (appId && appSecret) {
     try {
       const debug = await debugToken(cleanToken, appId, appSecret);
@@ -175,6 +176,9 @@ export async function verifyFacebookPageAccessToken(
           throw new FacebookPageDiscoveryError(
             "Received a Facebook User Access Token instead of a Page Access Token. Never pass a User token as a Page token; switch to 'User Access Token' mode or connect via Facebook OAuth."
           );
+        }
+        if ("profile_id" in debug.data && debug.data.profile_id) {
+          debugProfileId = String((debug.data as unknown as { profile_id?: string }).profile_id);
         }
         console.info("[FB PageToken] debug_token verified", {
           debugType: rawType || "UNKNOWN",
@@ -222,8 +226,14 @@ export async function verifyFacebookPageAccessToken(
     );
   }
 
-  const resolvedId = String(mePage.id);
-  const resolvedName = String(mePage.name);
+  const resolvedId = String(mePage.id).trim();
+  const resolvedName = String(mePage.name).trim();
+
+  if (debugProfileId && debugProfileId !== resolvedId) {
+    throw new FacebookPageDiscoveryError(
+      `Facebook Page token ownership mismatch: token profile ID (${debugProfileId}) does not match Graph /me Page ID (${resolvedId}).`
+    );
+  }
 
   if (appId && resolvedId === appId) {
     throw new FacebookPageDiscoveryError(
@@ -238,10 +248,15 @@ export async function verifyFacebookPageAccessToken(
     );
   }
 
+  // Page ID is the primary identity; never reject a valid Page token due to Page name formatting differences
   const expectedName = options.expectedPageName?.trim();
   if (expectedName && resolvedName.toLowerCase() !== expectedName.toLowerCase()) {
-    throw new FacebookPageDiscoveryError(
-      `Facebook Page name mismatch: token belongs to "${resolvedName}" (${resolvedId}), not "${expectedName}".`
+    console.info(
+      "[FB PageToken] Expected Page name differs from Meta Page name; storing canonical Meta Page name",
+      {
+        pageId: resolvedId,
+        metaPageName: resolvedName,
+      }
     );
   }
 
@@ -504,6 +519,20 @@ export async function validateFacebookPagePermissions(
     }
   }
 
+  if (resolvedPageId && resolvedPageId !== pageId) {
+    return {
+      valid: false,
+      grantedScopes: [],
+      missingScopes: required,
+      missingRecommendedCommentScopes: [FACEBOOK_COMMENT_REPLY_RECOMMENDED_SCOPE],
+      verifiedVia: verifiedVia === "unverified" ? "debug_token" : verifiedVia,
+      tokenType,
+      resolvedPageId,
+      expiresAt,
+      error: `Token ownership mismatch: this token belongs to Page ID ${resolvedPageId}, not ${pageId}.`,
+    };
+  }
+
   if (grantedScopes.length > 0) {
     const scopeSet = new Set(grantedScopes);
     const missing = required.filter((s) => !scopeSet.has(s));
@@ -532,18 +561,38 @@ export async function validateFacebookPagePermissions(
   const missingScopes: string[] = [];
 
   try {
+    let probedPage: { id?: string | number; name?: string } | undefined;
     try {
-      await facebookGraphFetch(`/${encodeURIComponent(pageId)}?fields=id,name,category`, {
-        headers: { Authorization: `Bearer ${accessToken}` },
-      });
+      probedPage = await facebookGraphFetch<{ id?: string | number; name?: string }>(
+        `/${encodeURIComponent(pageId)}?fields=id,name,category`,
+        {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        }
+      );
     } catch (richPageErr) {
       const richClass = classifyMetaError(richPageErr);
       if (richClass.category === "EXPIRED_TOKEN" || richClass.category === "INVALID_TOKEN") {
         throw richPageErr;
       }
-      await facebookGraphFetch(`/${encodeURIComponent(pageId)}?fields=id,name`, {
-        headers: { Authorization: `Bearer ${accessToken}` },
-      });
+      probedPage = await facebookGraphFetch<{ id?: string | number; name?: string }>(
+        `/${encodeURIComponent(pageId)}?fields=id,name`,
+        {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        }
+      );
+    }
+    if (probedPage?.id && String(probedPage.id).trim() !== pageId) {
+      return {
+        valid: false,
+        grantedScopes: [],
+        missingScopes: required,
+        missingRecommendedCommentScopes: [FACEBOOK_COMMENT_REPLY_RECOMMENDED_SCOPE],
+        verifiedVia: "capability_probes",
+        tokenType,
+        resolvedPageId: String(probedPage.id).trim(),
+        expiresAt,
+        error: `Token ownership mismatch: Graph API returned Page ID ${String(probedPage.id).trim()}, expected ${pageId}.`,
+      };
     }
     probedScopes.add("pages_show_list");
   } catch (err) {

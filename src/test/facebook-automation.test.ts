@@ -1171,4 +1171,194 @@ describe("Facebook Messenger & Page Automation Pipeline", () => {
     expect(allLogs).not.toContain(userToken);
     expect(allLogs).not.toContain(FB_APP_SECRET);
   });
+
+  it("uses Page ID as primary identity, accepts Page name formatting differences (roadfacing vs roadfacing.com), and stores Meta's canonical name", async () => {
+    memStore.facebookPages = [];
+    vi.stubEnv("FACEBOOK_GRAPH_API_VERSION", "v26.0");
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async (url: string) => {
+        if (url.includes("/debug_token")) {
+          return new Response(
+            JSON.stringify({
+              data: {
+                is_valid: true,
+                type: "PAGE",
+                profile_id: PAGE_ID,
+                scopes: [
+                  "pages_messaging",
+                  "pages_manage_metadata",
+                  "pages_show_list",
+                  "pages_read_engagement",
+                ],
+                expires_at: 0,
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        if (url === "https://graph.facebook.com/v26.0/me?fields=id,name") {
+          return new Response(JSON.stringify({ id: PAGE_ID, name: "roadfacing.com" }), {
+            status: 200,
+          });
+        }
+        if (url.includes(`/${PAGE_ID}?fields=category`)) {
+          return new Response(JSON.stringify({ category: "Website" }), { status: 200 });
+        }
+        if (url.includes(`/${PAGE_ID}/subscribed_apps`)) {
+          return new Response(JSON.stringify({ success: true }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      })
+    );
+
+    vi.mocked(getCurrentUser).mockResolvedValue({
+      id: "usr_1",
+      email: "dev@asrii.test",
+      name: "Dev",
+      workspaceId: "ws_roadfacing",
+      workspaceName: "Roadfacing",
+      role: "OWNER",
+      isDemo: false,
+    });
+
+    // 1. Repro case: client passes configured pageId 871646052938222 and pageName "roadfacing"
+    //    while Meta returns "roadfacing.com" -> MUST succeed and store "roadfacing.com"
+    const resExactIdDiffName = await fbConnectPost(
+      new NextRequest("https://asrii-automate.vercel.app/api/meta/facebook/connect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          accessToken: RAW_PAGE_TOKEN,
+          pageId: PAGE_ID,
+          pageName: "roadfacing",
+        }),
+      })
+    );
+    expect(resExactIdDiffName.status).toBe(200);
+    const json1 = await resExactIdDiffName.json();
+    expect(json1.success).toBe(true);
+    expect(json1.page.pageId).toBe(PAGE_ID);
+    expect(json1.page.pageName).toBe("roadfacing.com");
+    expect(memStore.facebookPages[0].pageName).toBe("roadfacing.com");
+    expect(memStore.facebookPages[0].encryptedAccessToken).not.toContain(RAW_PAGE_TOKEN);
+
+    // 2. Omitting pageId with formatted hint "Roadfacing" also succeeds & stores canonical "roadfacing.com"
+    const resNoIdDiffName = await fbConnectPost(
+      new NextRequest("https://asrii-automate.vercel.app/api/meta/facebook/connect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          accessToken: RAW_PAGE_TOKEN,
+          pageName: "Roadfacing",
+        }),
+      })
+    );
+    expect(resNoIdDiffName.status).toBe(200);
+    const json2 = await resNoIdDiffName.json();
+    expect(json2.page.pageName).toBe("roadfacing.com");
+
+    // 3. Wrong Page ID MUST still be rejected
+    const resWrongId = await fbConnectPost(
+      new NextRequest("https://asrii-automate.vercel.app/api/meta/facebook/connect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          accessToken: RAW_PAGE_TOKEN,
+          pageId: "999999999999999",
+          pageName: "roadfacing.com",
+        }),
+      })
+    );
+    expect(resWrongId.status).toBe(400);
+    const jsonWrongId = await resWrongId.json();
+    expect(jsonWrongId.error).toMatch(/Facebook Page ID mismatch/i);
+
+    // 4. Token ownership mismatch (debug_token profile_id != /me id) MUST still be rejected
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async (url: string) => {
+        if (url.includes("/debug_token")) {
+          return new Response(
+            JSON.stringify({
+              data: {
+                is_valid: true,
+                type: "PAGE",
+                profile_id: "111222333444555",
+                scopes: ["pages_messaging"],
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ id: PAGE_ID, name: "roadfacing.com" }), {
+          status: 200,
+        });
+      })
+    );
+    await expect(
+      verifyFacebookPageAccessToken(RAW_PAGE_TOKEN, { expectedPageId: PAGE_ID })
+    ).rejects.toThrow(/ownership mismatch/i);
+
+    // 5. USER token single-page /me/accounts with formatted hint "roadfacing" still connects "roadfacing.com"
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async (url: string) => {
+        if (url.includes("/debug_token")) {
+          return new Response(
+            JSON.stringify({
+              data: {
+                is_valid: true,
+                type: "USER",
+                scopes: [
+                  "pages_messaging",
+                  "pages_manage_metadata",
+                  "pages_show_list",
+                  "pages_read_engagement",
+                ],
+                expires_at: 0,
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes("/me/accounts")) {
+          return new Response(
+            JSON.stringify({
+              data: [
+                {
+                  id: PAGE_ID,
+                  name: "roadfacing.com",
+                  category: "Website",
+                  access_token: RAW_PAGE_TOKEN,
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes(`/${PAGE_ID}/subscribed_apps`)) {
+          return new Response(JSON.stringify({ success: true }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      })
+    );
+
+    const resUserSinglePage = await fbConnectPost(
+      new NextRequest("https://asrii-automate.vercel.app/api/meta/facebook/connect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          accessToken: "EAAB_USER_SINGLE_PAGE_TOKEN_123",
+          tokenKind: "USER",
+          pageName: "roadfacing",
+        }),
+      })
+    );
+    expect(resUserSinglePage.status).toBe(200);
+    const jsonUserSingle = await resUserSinglePage.json();
+    expect(jsonUserSingle.page.pageId).toBe(PAGE_ID);
+    expect(jsonUserSingle.page.pageName).toBe("roadfacing.com");
+  });
 });

@@ -1,6 +1,7 @@
 import { prisma } from "@/lib/db";
 import {
   FacebookPageDiscoveryError,
+  fetchFacebookPageProfile,
   getFacebookPageWebhookSubscriptions,
   subscribeFacebookPageWebhooks,
   unsubscribeFacebookPageWebhooks,
@@ -105,6 +106,13 @@ export async function connectFacebookPageWithToken(params: {
 
   if (params.preDiscoveredPage) {
     selectedPage = params.preDiscoveredPage;
+    const expectedId = params.requestedPageId?.trim();
+    if (expectedId && selectedPage.id !== expectedId) {
+      throw new FacebookConnectionError(
+        `Facebook Page ID mismatch: token belongs to "${selectedPage.name}" (${selectedPage.id}), not Page ID ${expectedId}.`,
+        400
+      );
+    }
   } else {
     // Direct Page Access Token path: validate strictly via GET /me?fields=id,name (never calls /me/accounts)
     try {
@@ -313,6 +321,17 @@ export async function refreshAndVerifyFacebookPage(params: {
     // Non-fatal diagnostic lookup
   }
 
+  // Keep stored Facebook Page name synchronized with Meta's canonical Page name
+  let canonicalPageName = page.pageName;
+  try {
+    const profile = await fetchFacebookPageProfile(page.pageId, decrypted);
+    if (profile?.id === page.pageId && profile?.name?.trim()) {
+      canonicalPageName = profile.name.trim();
+    }
+  } catch {
+    // Keep existing Page name if profile lookup is temporarily unavailable
+  }
+
   const nextHealth = permCheck.valid ? "HEALTHY" : "WARNING";
   const nextScopes =
     permCheck.grantedScopes.length > 0 ? permCheck.grantedScopes.join(",") : page.scopes;
@@ -320,6 +339,7 @@ export async function refreshAndVerifyFacebookPage(params: {
   const updated = await prisma.facebookPage.update({
     where: { id: page.id },
     data: {
+      pageName: canonicalPageName,
       scopes: nextScopes,
       tokenExpiresAt: permCheck.expiresAt ?? page.tokenExpiresAt,
       healthStatus: nextHealth,

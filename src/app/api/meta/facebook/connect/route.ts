@@ -15,6 +15,36 @@ import type { FacebookPageInfo } from "@/lib/meta/facebook/types";
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
+function normalizePageNameForMatch(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/^www\./, "")
+    .replace(/\.(com|org|net|io|co|in|app)$/i, "")
+    .replace(/[^a-z0-9]/g, "");
+}
+
+function findUniquePageByNameHint(
+  pages: FacebookPageInfo[],
+  nameHint?: string
+): FacebookPageInfo | null {
+  const trimmed = nameHint?.trim();
+  if (!trimmed) return null;
+
+  const exactMatches = pages.filter(
+    (p) => p.name.trim().toLowerCase() === trimmed.toLowerCase()
+  );
+  if (exactMatches.length === 1) return exactMatches[0];
+
+  const normalizedHint = normalizePageNameForMatch(trimmed);
+  if (!normalizedHint) return null;
+
+  const normalizedMatches = pages.filter(
+    (p) => normalizePageNameForMatch(p.name) === normalizedHint
+  );
+  return normalizedMatches.length === 1 ? normalizedMatches[0] : null;
+}
+
 /**
  * POST /api/meta/facebook/connect
  * Connects a Facebook Page via Page/User Access Token OR confirms selection
@@ -81,7 +111,26 @@ export async function POST(request: NextRequest) {
     if (tokenKind === "USER") {
       const discovery = await discoverFacebookPagesFromUserToken(accessToken.trim());
 
-      if (!reqId && !reqName && discovery.pages.length > 1) {
+      let matchedPage: FacebookPageInfo | undefined;
+      if (reqId) {
+        matchedPage = discovery.pages.find((p) => p.id === reqId);
+        if (!matchedPage) {
+          return NextResponse.json(
+            {
+              error: `Facebook Page ID mismatch: token returned ${discovery.pages
+                .map((p) => `${p.name} (${p.id})`)
+                .join(", ")}, not Page ID ${reqId}.`,
+            },
+            { status: 400 }
+          );
+        }
+      } else if (discovery.pages.length === 1) {
+        matchedPage = discovery.pages[0];
+      } else {
+        matchedPage = findUniquePageByNameHint(discovery.pages, reqName) ?? undefined;
+      }
+
+      if (!matchedPage) {
         const encryptedPending = encryptToken(
           JSON.stringify({ pages: discovery.pages, createdAt: Date.now() })
         );
@@ -102,31 +151,6 @@ export async function POST(request: NextRequest) {
           maxAge: 60 * 10,
         });
         return res;
-      }
-
-      let matchedPage = discovery.pages[0];
-      if (reqId) {
-        const exact = discovery.pages.find((p) => p.id === reqId);
-        if (!exact) {
-          return NextResponse.json(
-            {
-              error: `Page ID mismatch: token returned ${discovery.pages
-                .map((p) => `${p.name} (${p.id})`)
-                .join(", ")}, not Page ID ${reqId}.`,
-            },
-            { status: 400 }
-          );
-        }
-        matchedPage = exact;
-      } else if (reqName) {
-        const byName = discovery.pages.find((p) => p.name.toLowerCase() === reqName.toLowerCase());
-        if (!byName) {
-          return NextResponse.json(
-            { error: `Page name mismatch: token did not grant access to "${reqName}".` },
-            { status: 400 }
-          );
-        }
-        matchedPage = byName;
       }
 
       const result = await connectFacebookPageWithToken({

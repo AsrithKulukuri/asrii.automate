@@ -766,7 +766,7 @@ export function FacebookConnectPanel() {
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-medium text-[#D4D4D4] mb-1.5">
-                Facebook Page ID (Optional Check)
+                Facebook Page ID (Recommended)
               </label>
               <input
                 type="text"
@@ -778,7 +778,7 @@ export function FacebookConnectPanel() {
             </div>
             <div>
               <label className="block text-xs font-medium text-[#D4D4D4] mb-1.5">
-                Page Name (Optional Check)
+                Page Name Hint (Optional)
               </label>
               <input
                 type="text"
@@ -793,10 +793,10 @@ export function FacebookConnectPanel() {
           <div className="p-3 rounded-lg bg-[#141414] border border-[#222222] text-[11px] text-[#A3A3A3] space-y-1">
             <div className="flex items-center gap-1.5 text-[#F5F5F5] font-medium">
               <ShieldCheck className="w-3.5 h-3.5 text-[#34D399]" />
-              <span>Strict Identifier &amp; Security Check</span>
+              <span>Page ID Primary Validation &amp; Security</span>
             </div>
             <p>
-              Use your Facebook Page ID (e.g. <code>871646052938222</code>), NOT your Meta App ID, Facebook User ID, or Instagram Account ID (<code>1784...</code>). Tokens are AES-256-GCM encrypted server-side.
+              Validation uses your Facebook Page ID (e.g. <code>871646052938222</code>) as the primary identity — NOT your Meta App ID, Facebook User ID, or Instagram Account ID (<code>1784...</code>). Meta&apos;s canonical Page name is stored automatically, and tokens are AES-256-GCM encrypted server-side.
             </p>
           </div>
 
