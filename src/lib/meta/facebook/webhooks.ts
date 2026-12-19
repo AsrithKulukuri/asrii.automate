@@ -375,6 +375,7 @@ export function parseFacebookWebhookEvents(payload: unknown): ExtractedFacebookE
 
         const fromId = val.from?.id || val.sender_id || "fb_user_unknown";
         const fromName = val.from?.name || val.sender_name || "Facebook User";
+        const resolvedPostId = val.post_id || val.video_id || val.photo_id;
 
         events.push({
           eventId: `fb_cmt_${pageId}_${String(commentId)}`,
@@ -385,7 +386,7 @@ export function parseFacebookWebhookEvents(payload: unknown): ExtractedFacebookE
           text: rawText,
           timestamp: normalizeTs(val.created_time || entry.time),
           commentId: String(commentId),
-          postId: val.post_id ? String(val.post_id) : "fb_post_unknown",
+          postId: resolvedPostId ? String(resolvedPostId) : "fb_post_unknown",
           parentId: val.parent_id ? String(val.parent_id) : undefined,
         });
       }

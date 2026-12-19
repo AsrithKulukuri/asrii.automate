@@ -16,6 +16,9 @@ export interface FacebookPostItem {
   permalinkUrl?: string;
   pictureUrl?: string;
   commentsCount?: number;
+  mediaType?: "POST" | "REEL" | "VIDEO" | "PHOTO";
+  mediaProductType?: "POST" | "REELS";
+  videoId?: string;
 }
 
 export interface FacebookCommentItem {
@@ -114,6 +117,8 @@ export interface FacebookFeedChangeValue {
   comment_id?: string;
   id?: string;
   post_id?: string;
+  video_id?: string;
+  photo_id?: string;
   parent_id?: string;
   message?: string;
   text?: string;

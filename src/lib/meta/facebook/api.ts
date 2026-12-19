@@ -911,48 +911,234 @@ export async function takeMessengerThreadControl(
   }
 }
 
+interface RawFacebookPostNode {
+  id: string;
+  message?: string;
+  created_time?: string;
+  permalink_url?: string;
+  full_picture?: string;
+  comments?: { summary?: { total_count?: number } };
+  attachments?: {
+    data?: Array<{
+      media_type?: string;
+      type?: string;
+      url?: string;
+    }>;
+  };
+}
+
+function classifyFacebookPostType(p: RawFacebookPostNode): {
+  mediaType: FacebookPostItem["mediaType"];
+  mediaProductType: FacebookPostItem["mediaProductType"];
+} {
+  const permalink = (p.permalink_url || "").toLowerCase();
+  const attachment = p.attachments?.data?.[0];
+  const attMedia = (attachment?.media_type || "").toLowerCase();
+  const attType = (attachment?.type || "").toLowerCase();
+  const attUrl = (attachment?.url || "").toLowerCase();
+
+  if (
+    permalink.includes("/reel") ||
+    attUrl.includes("/reel") ||
+    attType.includes("reel")
+  ) {
+    return { mediaType: "REEL", mediaProductType: "REELS" };
+  }
+  if (attMedia === "video" || attType.includes("video")) {
+    return { mediaType: "VIDEO", mediaProductType: "POST" };
+  }
+  if (attMedia === "photo" || attType === "photo" || attType === "album") {
+    return { mediaType: "PHOTO", mediaProductType: "POST" };
+  }
+  return { mediaType: "POST", mediaProductType: "POST" };
+}
+
+function extractNumericSuffix(id: string): string {
+  const idx = id.lastIndexOf("_");
+  return idx >= 0 ? id.slice(idx + 1) : id;
+}
+
 export async function fetchFacebookPagePosts(
   pageId: string,
   accessToken: string,
   options: { after?: string; limit?: number } = {}
 ): Promise<{ posts: FacebookPostItem[]; nextCursor: string | null }> {
   const limit = Math.min(Math.max(options.limit || 20, 1), 50);
-  const params = new URLSearchParams({
-    fields: "id,message,created_time,permalink_url,full_picture,comments.summary(true).limit(0)",
-    limit: String(limit),
-  });
-  if (options.after) params.set("after", options.after);
+  const buildParams = (includeAttachments: boolean) => {
+    const params = new URLSearchParams({
+      fields: includeAttachments
+        ? "id,message,created_time,permalink_url,full_picture,attachments{media_type,type,url},comments.summary(true).limit(0)"
+        : "id,message,created_time,permalink_url,full_picture,comments.summary(true).limit(0)",
+      limit: String(limit),
+    });
+    if (options.after) params.set("after", options.after);
+    return params;
+  };
 
   try {
-    const res = await facebookGraphFetch<{
-      data?: Array<{
-        id: string;
-        message?: string;
-        created_time?: string;
-        permalink_url?: string;
-        full_picture?: string;
-        comments?: { summary?: { total_count?: number } };
-      }>;
+    let res: {
+      data?: RawFacebookPostNode[];
       paging?: { cursors?: { after?: string }; next?: string };
-    }>(`/${encodeURIComponent(pageId)}/posts?${params.toString()}`, {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
+    };
+    try {
+      res = await facebookGraphFetch(`/${encodeURIComponent(pageId)}/posts?${buildParams(true).toString()}`, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+    } catch (richErr) {
+      const classified = classifyMetaError(richErr);
+      if (classified.category === "EXPIRED_TOKEN" || classified.category === "INVALID_TOKEN") {
+        throw richErr;
+      }
+      res = await facebookGraphFetch(`/${encodeURIComponent(pageId)}/posts?${buildParams(false).toString()}`, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+    }
 
     return {
-      posts: (res?.data || []).map((p) => ({
-        id: String(p.id),
-        message: p.message,
-        createdTime: p.created_time,
-        permalinkUrl: p.permalink_url,
-        pictureUrl: p.full_picture,
-        commentsCount: p.comments?.summary?.total_count,
-      })),
+      posts: (res?.data || []).map((p) => {
+        const classifiedType = classifyFacebookPostType(p);
+        return {
+          id: String(p.id),
+          message: p.message,
+          createdTime: p.created_time,
+          permalinkUrl: p.permalink_url,
+          pictureUrl: p.full_picture,
+          commentsCount: p.comments?.summary?.total_count,
+          ...classifiedType,
+        };
+      }),
       nextCursor: res?.paging?.next ? res?.paging?.cursors?.after || null : null,
     };
   } catch (error) {
     const classified = classifyMetaError(error);
     throw new Error(`${classified.title}: ${classified.description}`);
   }
+}
+
+export async function fetchFacebookPageReels(
+  pageId: string,
+  accessToken: string,
+  options: { after?: string; limit?: number } = {}
+): Promise<{ reels: FacebookPostItem[]; nextCursor: string | null }> {
+  const limit = Math.min(Math.max(options.limit || 20, 1), 50);
+  const buildParams = (includeThumbnails: boolean) => {
+    const params = new URLSearchParams({
+      fields: includeThumbnails
+        ? "id,description,created_time,permalink_url,thumbnails,updated_time"
+        : "id,description,created_time,permalink_url",
+      limit: String(limit),
+    });
+    if (options.after) params.set("after", options.after);
+    return params;
+  };
+
+  let res: {
+    data?: Array<{
+      id: string;
+      description?: string;
+      created_time?: string;
+      updated_time?: string;
+      permalink_url?: string;
+      thumbnails?: { data?: Array<{ uri?: string; is_preferred?: boolean }> };
+    }>;
+    paging?: { cursors?: { after?: string }; next?: string };
+  };
+
+  try {
+    res = await facebookGraphFetch(
+      `/${encodeURIComponent(pageId)}/video_reels?${buildParams(true).toString()}`,
+      { headers: { Authorization: `Bearer ${accessToken}` } }
+    );
+  } catch (richErr) {
+    const classified = classifyMetaError(richErr);
+    if (classified.category === "EXPIRED_TOKEN" || classified.category === "INVALID_TOKEN") {
+      throw richErr;
+    }
+    res = await facebookGraphFetch(
+      `/${encodeURIComponent(pageId)}/video_reels?${buildParams(false).toString()}`,
+      { headers: { Authorization: `Bearer ${accessToken}` } }
+    );
+  }
+
+  return {
+    reels: (res?.data || []).map((r) => {
+      const thumb =
+        r.thumbnails?.data?.find((t) => t.is_preferred)?.uri || r.thumbnails?.data?.[0]?.uri;
+      const reelId = String(r.id);
+      return {
+        id: reelId,
+        videoId: reelId,
+        message: r.description,
+        createdTime: r.created_time || r.updated_time,
+        permalinkUrl: r.permalink_url || `https://www.facebook.com/reel/${reelId}/`,
+        pictureUrl: thumb,
+        mediaType: "REEL",
+        mediaProductType: "REELS",
+      };
+    }),
+    nextCursor: res?.paging?.next ? res?.paging?.cursors?.after || null : null,
+  };
+}
+
+/**
+ * Fetches both Facebook Page Posts (/posts) and Facebook Page Reels (/video_reels),
+ * merging duplicates by numeric object suffix so Reels keep Page post IDs if present
+ * and non-reel feeds never fail if video_reels is unavailable.
+ */
+export async function fetchFacebookPageMedia(
+  pageId: string,
+  accessToken: string,
+  options: { after?: string; limit?: number; includeReels?: boolean } = {}
+): Promise<{ posts: FacebookPostItem[]; nextCursor: string | null }> {
+  const includeReels = options.includeReels !== false && !options.after;
+  const [postsResult, reelsResult] = await Promise.allSettled([
+    fetchFacebookPagePosts(pageId, accessToken, options),
+    includeReels
+      ? fetchFacebookPageReels(pageId, accessToken, { limit: options.limit })
+      : Promise.resolve({ reels: [], nextCursor: null }),
+  ]);
+
+  if (postsResult.status === "rejected" && reelsResult.status === "rejected") {
+    throw postsResult.reason;
+  }
+
+  const basePosts = postsResult.status === "fulfilled" ? postsResult.value.posts : [];
+  const nextCursor = postsResult.status === "fulfilled" ? postsResult.value.nextCursor : null;
+  const rawReels = reelsResult.status === "fulfilled" ? reelsResult.value.reels : [];
+
+  const merged: FacebookPostItem[] = [...basePosts];
+  const indexBySuffix = new Map<string, number>();
+  merged.forEach((item, idx) => {
+    indexBySuffix.set(extractNumericSuffix(item.id), idx);
+  });
+
+  for (const reel of rawReels) {
+    const suffix = extractNumericSuffix(reel.id);
+    const existingIdx = indexBySuffix.get(suffix);
+    if (existingIdx !== undefined) {
+      const existing = merged[existingIdx];
+      merged[existingIdx] = {
+        ...existing,
+        mediaType: "REEL",
+        mediaProductType: "REELS",
+        videoId: reel.id,
+        message: existing.message || reel.message,
+        pictureUrl: existing.pictureUrl || reel.pictureUrl,
+        permalinkUrl: existing.permalinkUrl || reel.permalinkUrl,
+      };
+    } else {
+      indexBySuffix.set(suffix, merged.length);
+      merged.push(reel);
+    }
+  }
+
+  merged.sort((a, b) => {
+    const ta = a.createdTime ? new Date(a.createdTime).getTime() : 0;
+    const tb = b.createdTime ? new Date(b.createdTime).getTime() : 0;
+    return (Number.isFinite(tb) ? tb : 0) - (Number.isFinite(ta) ? ta : 0);
+  });
+
+  return { posts: merged, nextCursor };
 }
 
 export async function fetchFacebookPostComments(

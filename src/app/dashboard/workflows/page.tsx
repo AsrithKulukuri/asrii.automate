@@ -364,6 +364,11 @@ function WorkflowsContent() {
                           {triggerConfig.type === "FACEBOOK_COMMENT" && publicReplyEnabled && (
                             <Badge variant="mock" size="sm">Public Comment</Badge>
                           )}
+                          {triggerConfig.type === "FACEBOOK_COMMENT" && customRuleCount > 0 && (
+                            <Badge variant="success" size="sm">
+                              {customRuleCount} Custom Rule{customRuleCount > 1 ? "s" : ""}
+                            </Badge>
+                          )}
                         </>
                       ) : (
                         <>
@@ -400,10 +405,8 @@ function WorkflowsContent() {
                           <span>
                             Target:{" "}
                             {targetPostIds.length === 0
-                              ? isFacebook
-                                ? "All Facebook Page Posts"
-                                : "All Posts & Reels"
-                              : `${targetPostIds.length} Selected Post${
+                              ? "All Posts & Reels"
+                              : `${targetPostIds.length} Selected Post / Reel${
                                   targetPostIds.length > 1 ? "s" : ""
                                 }`}
                           </span>

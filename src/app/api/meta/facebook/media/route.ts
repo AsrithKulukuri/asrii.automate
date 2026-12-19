@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getCurrentUser, getOrCreateDemoSession } from "@/lib/auth";
 import {
   fetchFacebookConversations,
-  fetchFacebookPagePosts,
+  fetchFacebookPageMedia,
   fetchFacebookPostComments,
 } from "@/lib/meta/facebook/api";
 import { getActiveFacebookPage } from "@/lib/meta/facebook/account-service";
@@ -62,13 +62,17 @@ export async function GET(request: NextRequest) {
     }
 
     const after = searchParams.get("after")?.trim() || undefined;
-    const limitParam = parseInt(searchParams.get("limit") || "20", 10);
-    const limit = Number.isFinite(limitParam) ? limitParam : 20;
+    const limitParam = parseInt(searchParams.get("limit") || "24", 10);
+    const limit = Number.isFinite(limitParam) ? limitParam : 24;
+    const includeReels = searchParams.get("includeReels") !== "0";
 
-    const { posts, nextCursor } = await fetchFacebookPagePosts(page.pageId, token, {
+    const { posts, nextCursor } = await fetchFacebookPageMedia(page.pageId, token, {
       after,
       limit,
+      includeReels,
     });
+
+    const reelsCount = posts.filter((p) => p.mediaProductType === "REELS").length;
 
     return NextResponse.json({
       connected: true,
@@ -78,6 +82,12 @@ export async function GET(request: NextRequest) {
         pageName: page.pageName,
       },
       posts,
+      media: posts,
+      counts: {
+        all: posts.length,
+        reels: reelsCount,
+        posts: posts.length - reelsCount,
+      },
       nextCursor,
       hasMore: Boolean(nextCursor),
     });

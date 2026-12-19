@@ -266,6 +266,7 @@ import { encryptToken } from "../lib/crypto";
 import { GET as fbWebhookGet, POST as fbWebhookPost } from "../app/api/webhooks/facebook/route";
 import { POST as igWebhookPost } from "../app/api/webhooks/instagram/route";
 import { POST as fbConnectPost } from "../app/api/meta/facebook/connect/route";
+import { GET as fbMediaGet } from "../app/api/meta/facebook/media/route";
 import { GET as fbOauthGet } from "../app/api/meta/facebook/oauth/route";
 import { getCurrentUser } from "../lib/auth";
 import { executeWorkflow } from "../lib/engine/executor";
@@ -276,6 +277,8 @@ import {
   validateFacebookPagePermissions,
   verifyFacebookPageAccessToken,
 } from "../lib/meta/facebook/api";
+import { parseFacebookWebhookEvents } from "../lib/meta/facebook/webhooks";
+import { WorkflowSchema } from "../lib/workflow-schema";
 
 const FB_VERIFY_TOKEN = "fb_verify_secret_token_999";
 const IG_VERIFY_TOKEN = "ig_verify_secret_token_111";
@@ -1360,5 +1363,205 @@ describe("Facebook Messenger & Page Automation Pipeline", () => {
     const jsonUserSingle = await resUserSinglePage.json();
     expect(jsonUserSingle.page.pageId).toBe(PAGE_ID);
     expect(jsonUserSingle.page.pageName).toBe("roadfacing.com");
+  });
+
+  it("loads both Facebook Page Posts and Reels and executes per-Post/Reel rules across composite and bare IDs", async () => {
+    const REEL_ID = "555666777888";
+    const COMPOSITE_REEL_ID = `${PAGE_ID}_${REEL_ID}`;
+    const POST_ID = `${PAGE_ID}_111222333444`;
+    const OTHER_POST_ID = `${PAGE_ID}_999000111222`;
+
+    vi.mocked(getCurrentUser).mockResolvedValue({
+      id: "usr_1",
+      email: "dev@asrii.test",
+      name: "Dev",
+      workspaceId: "ws_roadfacing",
+      workspaceName: "Roadfacing",
+      role: "OWNER",
+      isDemo: false,
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async (url: string) => {
+        if (url.includes(`/${PAGE_ID}/posts`)) {
+          return new Response(
+            JSON.stringify({
+              data: [
+                {
+                  id: COMPOSITE_REEL_ID,
+                  message: "New product launch reel",
+                  created_time: "2026-12-19T10:00:00+0000",
+                  permalink_url: `https://www.facebook.com/reel/${REEL_ID}/`,
+                  full_picture: "https://cdn.example.com/reel-thumb.jpg",
+                  comments: { summary: { total_count: 14 } },
+                },
+                {
+                  id: POST_ID,
+                  message: "Roadfacing Photo Offer",
+                  created_time: "2026-12-18T10:00:00+0000",
+                  permalink_url: `https://www.facebook.com/${PAGE_ID}/posts/111222333444`,
+                  full_picture: "https://cdn.example.com/post-photo.jpg",
+                  attachments: { data: [{ media_type: "photo", type: "photo" }] },
+                  comments: { summary: { total_count: 4 } },
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes(`/${PAGE_ID}/video_reels`)) {
+          return new Response(
+            JSON.stringify({
+              data: [
+                {
+                  id: REEL_ID,
+                  description: "New product launch reel",
+                  created_time: "2026-12-19T10:00:00+0000",
+                  permalink_url: `https://www.facebook.com/reel/${REEL_ID}/`,
+                  thumbnails: { data: [{ uri: "https://cdn.example.com/reel-preferred.jpg", is_preferred: true }] },
+                },
+                {
+                  id: "444333222111",
+                  description: "Standalone Reel Only",
+                  created_time: "2026-12-17T10:00:00+0000",
+                  permalink_url: "https://www.facebook.com/reel/444333222111/",
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      })
+    );
+
+    const mediaRes = await fbMediaGet(
+      new NextRequest("https://asrii-automate.vercel.app/api/meta/facebook/media?limit=24")
+    );
+    expect(mediaRes.status).toBe(200);
+    const mediaJson = await mediaRes.json();
+    expect(mediaJson.connected).toBe(true);
+    expect(mediaJson.counts).toEqual({ all: 3, reels: 2, posts: 1 });
+    expect(mediaJson.posts[0].id).toBe(COMPOSITE_REEL_ID);
+    expect(mediaJson.posts[0].mediaProductType).toBe("REELS");
+    expect(mediaJson.posts[0].mediaType).toBe("REEL");
+
+    // Validate WorkflowSchema accepts selectedMedia + per-Post/Reel postRules on FACEBOOK
+    const parsed = WorkflowSchema.parse({
+      platform: "FACEBOOK",
+      facebookPageId: "fb_pg_roadfacing",
+      name: "Roadfacing Reels & Posts Automation",
+      isActive: true,
+      triggerConfig: {
+        type: "FACEBOOK_COMMENT",
+        pageId: PAGE_ID,
+        postIds: [REEL_ID, POST_ID],
+        selectedMedia: [{ id: REEL_ID, mediaType: "REEL", mediaProductType: "REELS" }],
+      },
+      conditionConfig: {
+        matchType: "CONTAINS_ANY",
+        keywords: ["price"],
+        excludedKeywords: ["spam"],
+        postIds: [REEL_ID, POST_ID],
+        postRules: [
+          {
+            postId: REEL_ID,
+            enabled: true,
+            matchType: "CONTAINS_ANY",
+            keywords: ["reelvip"],
+            dmEnabled: true,
+            dmTemplate: "Hi {{username}}! Here is your Reel VIP coupon!",
+            publicReplyEnabled: true,
+            publicReplyTemplates: ["Sent Reel VIP details to your Messenger!"],
+          },
+        ],
+      },
+      actionConfig: {
+        type: "FACEBOOK_COMMENT_REPLY",
+        dmEnabled: true,
+        template: "Hi {{username}}! Default Page Post reply.",
+        publicReplyEnabled: true,
+        publicReplyTemplates: ["Replied in Messenger!"],
+      },
+    });
+    expect(parsed.conditionConfig.postRules).toHaveLength(1);
+
+    memStore.workflows = [
+      {
+        id: "wf_fb_specific_reels",
+        workspaceId: "ws_roadfacing",
+        platform: "FACEBOOK",
+        connectedAccountId: null,
+        facebookPageId: "fb_pg_roadfacing",
+        name: "Roadfacing Reels & Posts Automation",
+        isActive: true,
+        triggerConfig: JSON.stringify(parsed.triggerConfig),
+        conditionConfig: JSON.stringify(parsed.conditionConfig),
+        actionConfig: JSON.stringify(parsed.actionConfig),
+      },
+    ];
+
+    // Feed comment arrives carrying video_id without post_id -> parsed cleanly
+    const extractedReelComment = parseFacebookWebhookEvents({
+      object: "page",
+      entry: [
+        {
+          id: PAGE_ID,
+          changes: [
+            {
+              field: "feed",
+              value: {
+                item: "comment",
+                verb: "add",
+                comment_id: "9988776655",
+                video_id: REEL_ID,
+                message: "reelvip please",
+                from: { id: "1234567890", name: "Reel Fan" },
+              },
+            },
+          ],
+        },
+      ],
+    });
+    expect(extractedReelComment[0].postId).toBe(REEL_ID);
+
+    // Comment arrives with Page-prefixed composite post_id while saved Reel rule uses bare REEL_ID -> matches custom Reel rule
+    const reelExec = await executeFacebookWorkflow({
+      workflowId: "wf_fb_specific_reels",
+      workspaceId: "ws_roadfacing",
+      mode: "MOCK",
+      event: {
+        eventId: "evt_reel_custom_1",
+        kind: "PAGE_COMMENT_RECEIVED",
+        pageId: PAGE_ID,
+        senderId: "1234567890",
+        senderName: "Reel Fan",
+        text: "Can I get reelvip link?",
+        postId: COMPOSITE_REEL_ID,
+        commentId: "8877665544",
+      },
+    });
+    expect(reelExec.status).toBe("SUCCESS");
+    expect(reelExec.generatedMessage).toBe("Hi Reel Fan! Here is your Reel VIP coupon!");
+    expect(reelExec.generatedPublicReply).toBe("Sent Reel VIP details to your Messenger!");
+
+    // Comment on unselected Page post MUST be SKIPPED
+    const unselectedExec = await executeFacebookWorkflow({
+      workflowId: "wf_fb_specific_reels",
+      workspaceId: "ws_roadfacing",
+      mode: "MOCK",
+      event: {
+        eventId: "evt_other_post_2",
+        kind: "PAGE_COMMENT_RECEIVED",
+        pageId: PAGE_ID,
+        senderId: "1234567890",
+        senderName: "Other User",
+        text: "reelvip price",
+        postId: OTHER_POST_ID,
+        commentId: "7766554433",
+      },
+    });
+    expect(unselectedExec.status).toBe("SKIPPED");
   });
 });

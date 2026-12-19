@@ -81,6 +81,25 @@ export function resolveTargetPostIds(
   return Array.from(collected);
 }
 
+export function doesPostIdMatch(targetId: string, incomingId: string): boolean {
+  const cleanTarget = (targetId || "").trim();
+  const cleanIncoming = (incomingId || "").trim();
+  if (!cleanTarget || !cleanIncoming) return false;
+  if (cleanTarget === cleanIncoming) return true;
+
+  // Allow matching bare Facebook Reel/Video/Post IDs (e.g. "123456789") against
+  // Page-prefixed composite IDs ("{pageId}_{itemId}") when one side omits the prefix.
+  const targetParts = cleanTarget.split("_");
+  const incomingParts = cleanIncoming.split("_");
+  if (targetParts.length === 1 && incomingParts.length === 2 && /^\d{5,30}$/.test(cleanTarget)) {
+    return incomingParts[1] === cleanTarget;
+  }
+  if (incomingParts.length === 1 && targetParts.length === 2 && /^\d{5,30}$/.test(cleanIncoming)) {
+    return targetParts[1] === cleanIncoming;
+  }
+  return false;
+}
+
 export function findPostRuleForPost(
   incomingPostId: string,
   condition: ConditionConfig
@@ -90,7 +109,7 @@ export function findPostRuleForPost(
   }
   const cleanPostId = incomingPostId.trim();
   return condition.postRules.find(
-    (rule) => rule && rule.enabled !== false && rule.postId?.trim() === cleanPostId
+    (rule) => rule && rule.enabled !== false && Boolean(rule.postId) && doesPostIdMatch(rule.postId, cleanPostId)
   );
 }
 
@@ -157,7 +176,10 @@ export function evaluateCommentCondition(
   const targetPostIds = resolveTargetPostIds(condition, triggerPostId, triggerPostIds);
   if (targetPostIds.length > 0) {
     const cleanIncomingPostId = (incomingPostId || "").trim();
-    if (!targetPostIds.includes(cleanIncomingPostId)) {
+    const matchesTarget = targetPostIds.some((targetId) =>
+      doesPostIdMatch(targetId, cleanIncomingPostId)
+    );
+    if (!matchesTarget) {
       return {
         matched: false,
         reason: `Comment post ID (${incomingPostId}) does not match target post ID (${targetPostIds.join(", ")})`,

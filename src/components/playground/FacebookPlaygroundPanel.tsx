@@ -495,7 +495,7 @@ export function FacebookPlaygroundPanel() {
                 <div className="space-y-3 pt-2 border-t border-[#1F1F1F]">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-medium text-[#D4D4D4]">
-                      Page Post &amp; Comment IDs
+                      Page Post / Reel &amp; Comment IDs
                     </span>
                     {fbState?.connected && (
                       <Button
@@ -506,7 +506,7 @@ export function FacebookPlaygroundPanel() {
                         onClick={loadFbPosts}
                         leftIcon={<RefreshCw className="w-3 h-3" />}
                       >
-                        Load Real FB Posts
+                        Load FB Posts &amp; Reels
                       </Button>
                     )}
                   </div>
@@ -524,7 +524,8 @@ export function FacebookPlaygroundPanel() {
                               : "bg-[#141414] border-[#262626] text-[#A3A3A3]"
                           }`}
                         >
-                          {p.message ? p.message.slice(0, 22) : p.id.slice(-8)}
+                          [{p.mediaType || "POST"}]{" "}
+                          {p.message ? p.message.slice(0, 20) : p.id.slice(-8)}
                         </button>
                       ))}
                     </div>
@@ -558,7 +559,7 @@ export function FacebookPlaygroundPanel() {
                       type="text"
                       value={postId}
                       onChange={(e) => setPostId(e.target.value)}
-                      placeholder="Facebook Post ID"
+                      placeholder="Facebook Post or Reel ID"
                       className="px-2.5 py-2 rounded-lg bg-[#0A0A0A] border border-[#2B2B2B] text-xs font-mono text-[#F5F5F5]"
                     />
                     <input
