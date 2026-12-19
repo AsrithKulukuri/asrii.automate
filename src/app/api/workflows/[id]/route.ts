@@ -25,6 +25,14 @@ export async function GET(
             profilePictureUrl: true,
           },
         },
+        facebookPage: {
+          select: {
+            id: true,
+            pageId: true,
+            pageName: true,
+            pictureUrl: true,
+          },
+        },
         executions: {
           take: 20,
           orderBy: { createdAt: "desc" },
@@ -69,11 +77,21 @@ export async function PUT(
       return NextResponse.json({ error: "Workflow not found" }, { status: 404 });
     }
 
+    // Enforce immutable platform identity on existing workflows
+    const existingPlatform = existing.platform === "FACEBOOK" ? "FACEBOOK" : "INSTAGRAM";
+    if (body.platform && body.platform !== existingPlatform) {
+      return NextResponse.json(
+        { error: `Cannot change workflow platform from ${existingPlatform} to ${body.platform}. Create a new workflow instead.` },
+        { status: 400 }
+      );
+    }
+
     // Validate full payload when editing config objects; allow partial isActive toggle updates
     let validatedData: {
       name: string;
       description: string | null | undefined;
       isActive: boolean;
+      facebookPageId?: string | null;
       triggerConfig: string;
       conditionConfig: string;
       actionConfig: string;
@@ -81,6 +99,8 @@ export async function PUT(
 
     if (body.triggerConfig || body.conditionConfig || body.actionConfig) {
       const parsed = WorkflowSchema.parse({
+        platform: existingPlatform,
+        facebookPageId: body.facebookPageId ?? existing.facebookPageId ?? undefined,
         name: body.name ?? existing.name,
         description: body.description ?? existing.description ?? undefined,
         isActive: body.isActive ?? existing.isActive,
@@ -92,6 +112,9 @@ export async function PUT(
         name: parsed.name,
         description: parsed.description,
         isActive: parsed.isActive,
+        ...(existingPlatform === "FACEBOOK" && parsed.facebookPageId !== undefined
+          ? { facebookPageId: parsed.facebookPageId }
+          : {}),
         triggerConfig: JSON.stringify(parsed.triggerConfig),
         conditionConfig: JSON.stringify(parsed.conditionConfig),
         actionConfig: JSON.stringify(parsed.actionConfig),

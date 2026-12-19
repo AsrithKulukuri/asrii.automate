@@ -1,5 +1,10 @@
-import { WorkflowEditor } from "@/components/workflow/WorkflowEditor";
+import React, { Suspense } from "react";
+import { WorkflowBuilderHost } from "@/components/workflow/WorkflowBuilderHost";
 
 export default function NewWorkflowPage() {
-  return <WorkflowEditor />;
+  return (
+    <Suspense fallback={<div className="p-8 text-xs text-[#737373]">Loading workflow builder...</div>}>
+      <WorkflowBuilderHost />
+    </Suspense>
+  );
 }

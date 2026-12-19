@@ -331,20 +331,20 @@ export function evaluateCommentCondition(
 
 /**
  * Replaces message template variables with runtime values.
- * Supports: {{username}}, {{comment}}
+ * Supports: {{username}}, {{name}}, {{comment}}, {{message}}
  */
 export function renderMessageTemplate(
   template: string,
-  variables: { username?: string; comment?: string }
+  variables: { username?: string; name?: string; comment?: string; message?: string }
 ): string {
   let result = template;
-  if (variables.username !== undefined) {
-    const userVal = variables.username;
-    result = result.replace(/{{\s*username\s*}}/gi, () => userVal);
+  const resolvedName = variables.username ?? variables.name;
+  if (resolvedName !== undefined) {
+    result = result.replace(/{{\s*(username|name)\s*}}/gi, () => resolvedName);
   }
-  if (variables.comment !== undefined) {
-    const commentVal = variables.comment;
-    result = result.replace(/{{\s*comment\s*}}/gi, () => commentVal);
+  const resolvedText = variables.comment ?? variables.message;
+  if (resolvedText !== undefined) {
+    result = result.replace(/{{\s*(comment|message)\s*}}/gi, () => resolvedText);
   }
   return result;
 }

@@ -12,18 +12,25 @@ import {
   Clock,
   ChevronRight,
 } from "lucide-react";
+import { usePlatform } from "@/components/providers/PlatformProvider";
+import { InstagramIcon } from "@/components/icons/InstagramIcon";
+import { FacebookIcon } from "@/components/icons/FacebookIcon";
 
 interface ExecutionItem {
   id: string;
   workflowId: string;
   workflowName: string;
+  platform?: "INSTAGRAM" | "FACEBOOK";
   status: "SUCCESS" | "FAILED" | "SKIPPED" | "UNSUPPORTED";
   mode: "MOCK" | "LIVE";
   inputPayload: {
+    pageId?: string;
     postId?: string;
     commentId?: string;
+    senderId?: string;
     username?: string;
     text?: string;
+    kind?: string;
   };
   executionLogs: Array<{
     step: string;
@@ -38,11 +45,14 @@ interface ExecutionItem {
 }
 
 export default function ActivityPage() {
+  const { platform } = usePlatform();
+  const isFacebook = platform === "FACEBOOK";
+
   const [executions, setExecutions] = useState<ExecutionItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [selectedExecution, setSelectedExecution] = useState<ExecutionItem | null>(null);
 
-  // Filters
+  // Filters (preserved across platform switches)
   const [statusFilter, setStatusFilter] = useState("ALL");
   const [modeFilter, setModeFilter] = useState("ALL");
   const [searchQuery, setSearchQuery] = useState("");
@@ -51,6 +61,7 @@ export default function ActivityPage() {
     setIsLoading(true);
     try {
       const url = new URL("/api/activity", window.location.origin);
+      url.searchParams.set("platform", platform);
       if (statusFilter !== "ALL") url.searchParams.set("status", statusFilter);
       if (modeFilter !== "ALL") url.searchParams.set("mode", modeFilter);
 
@@ -71,6 +82,7 @@ export default function ActivityPage() {
     async function load() {
       try {
         const url = new URL("/api/activity", window.location.origin);
+        url.searchParams.set("platform", platform);
         if (statusFilter !== "ALL") url.searchParams.set("status", statusFilter);
         if (modeFilter !== "ALL") url.searchParams.set("mode", modeFilter);
 
@@ -93,7 +105,7 @@ export default function ActivityPage() {
     return () => {
       ignore = true;
     };
-  }, [statusFilter, modeFilter]);
+  }, [statusFilter, modeFilter, platform]);
 
   const filtered = executions.filter((e) => {
     if (!searchQuery.trim()) return true;
@@ -110,11 +122,23 @@ export default function ActivityPage() {
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight text-[#F5F5F5]">
-            Activity & Execution Logs
-          </h1>
+          <div className="flex items-center gap-2.5">
+            {isFacebook ? (
+              <FacebookIcon className="w-5 h-5 text-[#60A5FA]" />
+            ) : (
+              <InstagramIcon className="w-5 h-5 text-[#F472B6]" />
+            )}
+            <h1 className="text-2xl font-bold tracking-tight text-[#F5F5F5]">
+              {isFacebook ? "Facebook Activity & Execution Logs" : "Instagram Activity & Execution Logs"}
+            </h1>
+            <Badge variant={isFacebook ? "mock" : "live"} size="sm">
+              {platform}
+            </Badge>
+          </div>
           <p className="text-sm text-[#A3A3A3] mt-1">
-            Real-time webhook events, keyword evaluations, and Meta Graph API messaging records.
+            {isFacebook
+              ? "Real-time Messenger events, Page comments, handover logs, and Facebook Graph API execution records."
+              : "Real-time Instagram webhook events, keyword evaluations, and Meta Graph API messaging records."}
           </p>
         </div>
         <Button
@@ -185,9 +209,10 @@ export default function ActivityPage() {
             <thead className="bg-[#141414] border-b border-[#222222] text-[#737373] uppercase font-mono tracking-wider text-[11px]">
               <tr>
                 <th className="px-4 py-3">Status</th>
+                <th className="px-4 py-3">Platform</th>
                 <th className="px-4 py-3">Workflow</th>
-                <th className="px-4 py-3">Commenter</th>
-                <th className="px-4 py-3">Comment Preview</th>
+                <th className="px-4 py-3">{isFacebook ? "Sender / PSID" : "Commenter"}</th>
+                <th className="px-4 py-3">{isFacebook ? "Message / Comment" : "Comment Preview"}</th>
                 <th className="px-4 py-3">Mode</th>
                 <th className="px-4 py-3">Duration</th>
                 <th className="px-4 py-3">Timestamp</th>
@@ -197,15 +222,15 @@ export default function ActivityPage() {
             <tbody className="divide-y divide-[#1F1F1F]">
               {isLoading ? (
                 <tr>
-                  <td colSpan={8} className="p-8 text-center text-[#737373] animate-shimmer">
+                  <td colSpan={9} className="p-8 text-center text-[#737373] animate-shimmer">
                     Loading activity stream...
                   </td>
                 </tr>
               ) : filtered.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="p-12 text-center text-[#737373]">
+                  <td colSpan={9} className="p-12 text-center text-[#737373]">
                     <Clock className="w-8 h-8 text-[#404040] mx-auto mb-2" />
-                    No matching activity events found.
+                    No matching {isFacebook ? "Facebook" : "Instagram"} activity events found.
                   </td>
                 </tr>
               ) : (
@@ -228,11 +253,18 @@ export default function ActivityPage() {
                         {item.status}
                       </Badge>
                     </td>
+                    <td className="px-4 py-3.5 whitespace-nowrap">
+                      <Badge variant={item.platform === "FACEBOOK" ? "mock" : "live"} size="sm">
+                        {item.platform || platform}
+                      </Badge>
+                    </td>
                     <td className="px-4 py-3.5 font-medium text-[#F5F5F5] whitespace-nowrap">
                       {item.workflowName}
                     </td>
                     <td className="px-4 py-3.5 font-mono text-[#A3A3A3] whitespace-nowrap">
-                      @{item.inputPayload?.username || "unknown"}
+                      {item.platform === "FACEBOOK"
+                        ? item.inputPayload?.username || item.inputPayload?.senderId || "user"
+                        : `@${item.inputPayload?.username || "unknown"}`}
                     </td>
                     <td className="px-4 py-3.5 text-[#737373] max-w-xs truncate">
                       &quot;{item.inputPayload?.text || "..."}&quot;

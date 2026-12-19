@@ -20,6 +20,8 @@ import {
   RefreshCw,
 } from "lucide-react";
 import type { InstagramCommentItem, InstagramMediaItem } from "@/lib/meta/types";
+import { usePlatform } from "@/components/providers/PlatformProvider";
+import { FacebookPlaygroundPanel } from "@/components/playground/FacebookPlaygroundPanel";
 
 interface WorkflowOption {
   id: string;
@@ -104,7 +106,7 @@ function PlaygroundContent() {
     async function loadData() {
       try {
         const [wfRes, accRes] = await Promise.all([
-          fetch("/api/workflows"),
+          fetch("/api/workflows?platform=INSTAGRAM"),
           fetch("/api/meta/account"),
         ]);
         const wfData = await wfRes.json();
@@ -771,9 +773,11 @@ function PlaygroundContent() {
 }
 
 export default function PlaygroundPage() {
+  const { platform } = usePlatform();
+
   return (
     <Suspense fallback={<div className="p-8 text-xs text-[#737373]">Loading playground...</div>}>
-      <PlaygroundContent />
+      {platform === "FACEBOOK" ? <FacebookPlaygroundPanel /> : <PlaygroundContent />}
     </Suspense>
   );
 }

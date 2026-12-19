@@ -325,10 +325,11 @@ export async function POST(request: NextRequest) {
         }
       }
 
-      // 6. Active Workflow Retrieval & Execution
+      // 6. Active Workflow Retrieval & Execution (Strictly INSTAGRAM only)
       const activeWorkflows = await prisma.workflow.findMany({
         where: {
           workspaceId,
+          platform: "INSTAGRAM",
           isActive: true,
           OR: [
             { connectedAccountId: matchedAccountId },

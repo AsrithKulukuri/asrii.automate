@@ -4,18 +4,34 @@ import { getCurrentUser, getOrCreateDemoSession } from "@/lib/auth";
 import { WorkflowSchema } from "@/lib/workflow-schema";
 import { z } from "zod";
 
-export async function GET() {
+export async function GET(request: NextRequest) {
+  const { searchParams } = new URL(request.url);
+  const platformParam = searchParams.get("platform")?.toUpperCase();
+  const platformFilter =
+    platformParam === "INSTAGRAM" || platformParam === "FACEBOOK" ? platformParam : undefined;
+
   try {
     const user = (await getCurrentUser()) || (await getOrCreateDemoSession());
 
     const workflows = await prisma.workflow.findMany({
-      where: { workspaceId: user.workspaceId },
+      where: {
+        workspaceId: user.workspaceId,
+        ...(platformFilter ? { platform: platformFilter } : {}),
+      },
       include: {
         connectedAccount: {
           select: {
             id: true,
             igUsername: true,
             profilePictureUrl: true,
+          },
+        },
+        facebookPage: {
+          select: {
+            id: true,
+            pageId: true,
+            pageName: true,
+            pictureUrl: true,
           },
         },
         executions: {
@@ -39,7 +55,10 @@ export async function GET() {
     return NextResponse.json({ workflows });
   } catch (error) {
     console.warn("[GET /api/workflows] DB query failed, returning demo fallback:", (error as Error).message);
-    return NextResponse.json({ workflows: FALLBACK_DEMO_WORKFLOWS });
+    const fallback = platformFilter
+      ? FALLBACK_DEMO_WORKFLOWS.filter((w) => w.platform === platformFilter)
+      : FALLBACK_DEMO_WORKFLOWS;
+    return NextResponse.json({ workflows: fallback });
   }
 }
 
@@ -47,6 +66,7 @@ const FALLBACK_DEMO_WORKFLOWS = [
   {
     id: "wf_demo_price_inquiry",
     workspaceId: "ws_demo_developer_01",
+    platform: "INSTAGRAM",
     name: "Price Inquiry Auto-Reply",
     description: "Sends permitted private reply when someone asks about pricing or rates.",
     isActive: true,
@@ -82,6 +102,7 @@ const FALLBACK_DEMO_WORKFLOWS = [
   {
     id: "wf_demo_vip_access",
     workspaceId: "ws_demo_developer_01",
+    platform: "INSTAGRAM",
     name: "VIP Early Access Invite",
     description: "Invites commenters who mention VIP or Beta into private beta access.",
     isActive: true,
@@ -123,15 +144,37 @@ export async function POST(request: NextRequest) {
 
     const parsed = WorkflowSchema.parse(body);
 
-    const connectedAccount = await prisma.connectedAccount.findFirst({
-      where: { workspaceId: user.workspaceId, isActive: true, igUserId: { not: "17841400012345678" } },
-      orderBy: { updatedAt: "desc" },
-    });
+    let connectedAccountId: string | undefined;
+    let facebookPageId: string | undefined;
+
+    if (parsed.platform === "FACEBOOK") {
+      const fbPage = parsed.facebookPageId
+        ? await prisma.facebookPage.findFirst({
+            where: {
+              id: parsed.facebookPageId,
+              workspaceId: user.workspaceId,
+              isActive: true,
+            },
+          })
+        : await prisma.facebookPage.findFirst({
+            where: { workspaceId: user.workspaceId, isActive: true },
+            orderBy: [{ isDefault: "desc" }, { updatedAt: "desc" }],
+          });
+      facebookPageId = fbPage?.id;
+    } else {
+      const connectedAccount = await prisma.connectedAccount.findFirst({
+        where: { workspaceId: user.workspaceId, isActive: true, igUserId: { not: "17841400012345678" } },
+        orderBy: { updatedAt: "desc" },
+      });
+      connectedAccountId = connectedAccount?.id;
+    }
 
     const workflow = await prisma.workflow.create({
       data: {
         workspaceId: user.workspaceId,
-        connectedAccountId: connectedAccount?.id,
+        platform: parsed.platform,
+        connectedAccountId,
+        facebookPageId,
         name: parsed.name,
         description: parsed.description,
         isActive: parsed.isActive,
@@ -148,7 +191,7 @@ export async function POST(request: NextRequest) {
         action: "WORKFLOW_CREATED",
         targetType: "WORKFLOW",
         targetId: workflow.id,
-        metadata: JSON.stringify({ name: workflow.name }),
+        metadata: JSON.stringify({ name: workflow.name, platform: workflow.platform }),
       },
     });
 

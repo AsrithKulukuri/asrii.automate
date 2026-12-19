@@ -94,13 +94,21 @@ export function classifyMetaError(error: unknown): ClassifiedMetaError {
       };
     }
 
-    // Code 10 / 2534022: Outside allowed messaging window (7-day private reply rule or 24-hr DM window)
-    if (code === 10 || subcode === 2534022 || msg.includes("outside") || msg.includes("window")) {
+    // Code 10 / 2534022 / 2018278: Outside allowed messaging window (7-day private reply rule or 24-hr DM/Messenger window)
+    if (
+      code === 10 ||
+      subcode === 2534022 ||
+      subcode === 2018278 ||
+      msg.includes("outside") ||
+      msg.includes("window")
+    ) {
       return {
         category: "EXPIRED_MESSAGING_WINDOW",
         title: "Messaging Window Expired",
-        description: "Meta allows private replies only within 7 days of comment creation, and standard DMs within 24 hours of customer interaction.",
-        troubleshooting: "Ensure you are replying to comments created within the past 7 days.",
+        description:
+          "Meta allows private comment replies within 7 days of comment creation, and standard DMs/Messenger responses within 24 hours of customer interaction.",
+        troubleshooting:
+          "Ensure you are replying within Meta's active 24-hour Messenger window or 7-day comment private reply window.",
         rawCode: code,
         rawSubcode: subcode,
         fbtraceId,

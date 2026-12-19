@@ -10,12 +10,17 @@ export async function GET(request: NextRequest) {
     const status = searchParams.get("status");
     const mode = searchParams.get("mode");
     const workflowId = searchParams.get("workflowId");
+    const platformParam = searchParams.get("platform")?.toUpperCase();
+    const platformFilter =
+      platformParam === "INSTAGRAM" || platformParam === "FACEBOOK" ? platformParam : undefined;
     const limit = parseInt(searchParams.get("limit") || "50", 10);
 
     const whereClause: Record<string, unknown> = {
       workflow: {
         workspaceId: user.workspaceId,
+        ...(platformFilter ? { platform: platformFilter } : {}),
       },
+      ...(platformFilter ? { platform: platformFilter } : {}),
     };
 
     if (status && status !== "ALL") {
@@ -38,6 +43,7 @@ export async function GET(request: NextRequest) {
             select: {
               id: true,
               name: true,
+              platform: true,
             },
           },
         },
@@ -45,13 +51,27 @@ export async function GET(request: NextRequest) {
         take: limit,
       }),
       prisma.workflowExecution.count({
-        where: { workflow: { workspaceId: user.workspaceId } },
+        where: {
+          workflow: {
+            workspaceId: user.workspaceId,
+            ...(platformFilter ? { platform: platformFilter } : {}),
+          },
+          ...(platformFilter ? { platform: platformFilter } : {}),
+        },
       }),
       prisma.workflow.count({
-        where: { workspaceId: user.workspaceId, isActive: true },
+        where: {
+          workspaceId: user.workspaceId,
+          isActive: true,
+          ...(platformFilter ? { platform: platformFilter } : {}),
+        },
       }),
       prisma.messageLog.count({
-        where: { workspaceId: user.workspaceId, status: "SENT" },
+        where: {
+          workspaceId: user.workspaceId,
+          status: "SENT",
+          ...(platformFilter ? { platform: platformFilter } : {}),
+        },
       }),
     ]);
 
@@ -59,21 +79,33 @@ export async function GET(request: NextRequest) {
     const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
     const recent24hCount = await prisma.workflowExecution.count({
       where: {
-        workflow: { workspaceId: user.workspaceId },
+        workflow: {
+          workspaceId: user.workspaceId,
+          ...(platformFilter ? { platform: platformFilter } : {}),
+        },
+        ...(platformFilter ? { platform: platformFilter } : {}),
         createdAt: { gte: oneDayAgo },
       },
     });
 
     const successCount = await prisma.workflowExecution.count({
       where: {
-        workflow: { workspaceId: user.workspaceId },
+        workflow: {
+          workspaceId: user.workspaceId,
+          ...(platformFilter ? { platform: platformFilter } : {}),
+        },
+        ...(platformFilter ? { platform: platformFilter } : {}),
         status: "SUCCESS",
       },
     });
 
     const failedCount = await prisma.workflowExecution.count({
       where: {
-        workflow: { workspaceId: user.workspaceId },
+        workflow: {
+          workspaceId: user.workspaceId,
+          ...(platformFilter ? { platform: platformFilter } : {}),
+        },
+        ...(platformFilter ? { platform: platformFilter } : {}),
         status: "FAILED",
       },
     });
@@ -83,6 +115,7 @@ export async function GET(request: NextRequest) {
         id: e.id,
         workflowId: e.workflowId,
         workflowName: e.workflow?.name || "Deleted Workflow",
+        platform: e.platform || e.workflow?.platform || "INSTAGRAM",
         status: e.status,
         mode: e.mode,
         inputPayload: JSON.parse(e.inputPayload),

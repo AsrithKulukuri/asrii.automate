@@ -114,6 +114,24 @@ export async function executeWorkflow(input: ExecuteWorkflowInput): Promise<Exec
     };
   }
 
+  if ((workflow as { platform?: string }).platform === "FACEBOOK") {
+    recordStep(
+      "PLATFORM_ISOLATION_GUARD",
+      "FAILED",
+      "Cross-platform isolation blocked execution: FACEBOOK workflow cannot be triggered by an Instagram event."
+    );
+    return {
+      executionId: "exec_iso_" + Date.now(),
+      status: "FAILED",
+      mode: input.mode,
+      workflowName: workflow.name,
+      durationMs: Date.now() - startTime,
+      timeline,
+      responsePayload: { error: "Cross-platform isolation violation (FACEBOOK workflow)" },
+      errorMessage: "FACEBOOK workflow cannot execute from Instagram event",
+    };
+  }
+
   recordStep("WORKFLOW_LOADED", "SUCCESS", `Loaded workflow "${workflow.name}"`, {
     isActive: workflow.isActive,
     workspaceId: workflow.workspaceId,

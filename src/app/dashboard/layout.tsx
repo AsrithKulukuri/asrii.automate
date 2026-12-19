@@ -1,7 +1,15 @@
+import { cookies } from "next/headers";
 import { getCurrentUser, getOrCreateDemoSession } from "@/lib/auth";
 import { prisma } from "@/lib/db";
 import { DashboardShell } from "@/components/layout/DashboardShell";
+import {
+  PlatformProvider,
+  type ActivePlatform,
+  type FacebookPageSummary,
+  type InstagramAccountSummary,
+} from "@/components/providers/PlatformProvider";
 import { getMetaApiVersion } from "@/lib/meta/config";
+import { getFacebookGraphApiVersion } from "@/lib/meta/facebook/config";
 
 export default async function DashboardLayout({
   children,
@@ -9,31 +17,60 @@ export default async function DashboardLayout({
   children: React.ReactNode;
 }) {
   let user = await getCurrentUser();
-  const apiVersion = getMetaApiVersion();
+  const igApiVersion = getMetaApiVersion();
+  const fbApiVersion = getFacebookGraphApiVersion();
 
-  // If not logged in, auto-provision developer demo session for friction-free local dev
+  const cookieStore = await cookies();
+  const rawPlatformCookie = cookieStore.get("asrii_platform")?.value?.toUpperCase();
+  const initialPlatform: ActivePlatform =
+    rawPlatformCookie === "FACEBOOK" ? "FACEBOOK" : "INSTAGRAM";
+
   if (!user) {
     user = await getOrCreateDemoSession();
   }
 
-  let account = null;
+  let instagramAccount: InstagramAccountSummary | null = null;
+  let facebookPages: FacebookPageSummary[] = [];
+
   try {
-    account = await prisma.connectedAccount.findFirst({
-      where: {
-        workspaceId: user.workspaceId,
-        isActive: true,
-        igUserId: { not: "17841400012345678" },
-      },
-      select: {
-        igUsername: true,
-        healthStatus: true,
-        isDeveloperToken: true,
-      },
-    });
+    const [igAcc, fbList] = await Promise.all([
+      prisma.connectedAccount.findFirst({
+        where: {
+          workspaceId: user.workspaceId,
+          isActive: true,
+          igUserId: { not: "17841400012345678" },
+        },
+        select: {
+          igUserId: true,
+          igUsername: true,
+          healthStatus: true,
+          isDeveloperToken: true,
+        },
+      }),
+      prisma.facebookPage.findMany({
+        where: {
+          workspaceId: user.workspaceId,
+          isActive: true,
+        },
+        orderBy: [{ isDefault: "desc" }, { updatedAt: "desc" }],
+        select: {
+          id: true,
+          pageId: true,
+          pageName: true,
+          healthStatus: true,
+          isDeveloperToken: true,
+          isDefault: true,
+          webhookSubscribed: true,
+        },
+      }),
+    ]);
+
+    instagramAccount = igAcc;
+    facebookPages = fbList;
   } catch (err) {
     console.warn("[DashboardLayout] DB query notice:", (err as Error).message);
     if (user.isDemo) {
-      account = {
+      instagramAccount = {
         igUsername: "asrii.official",
         healthStatus: "HEALTHY",
         isDeveloperToken: true,
@@ -42,8 +79,14 @@ export default async function DashboardLayout({
   }
 
   return (
-    <DashboardShell user={user} connectedAccount={account} apiVersion={apiVersion}>
-      {children}
-    </DashboardShell>
+    <PlatformProvider
+      initialPlatform={initialPlatform}
+      initialInstagramAccount={instagramAccount}
+      initialFacebookPages={facebookPages}
+      igApiVersion={igApiVersion}
+      fbApiVersion={fbApiVersion}
+    >
+      <DashboardShell user={user}>{children}</DashboardShell>
+    </PlatformProvider>
   );
 }

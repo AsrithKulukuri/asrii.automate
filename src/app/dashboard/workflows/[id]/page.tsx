@@ -1,6 +1,7 @@
 import { prisma } from "@/lib/db";
 import { getCurrentUser, getOrCreateDemoSession } from "@/lib/auth";
 import { WorkflowEditor } from "@/components/workflow/WorkflowEditor";
+import { FacebookWorkflowEditor } from "@/components/workflow/FacebookWorkflowEditor";
 import { notFound } from "next/navigation";
 
 export const dynamic = "force-dynamic";
@@ -51,6 +52,23 @@ export default async function EditWorkflowPage(props: {
     actionConfig = JSON.parse(workflow.actionConfig);
   } catch {
     // fallback
+  }
+
+  if (workflow.platform === "FACEBOOK") {
+    return (
+      <FacebookWorkflowEditor
+        initialData={{
+          id: workflow.id,
+          facebookPageId: workflow.facebookPageId,
+          name: workflow.name,
+          description: workflow.description || undefined,
+          isActive: workflow.isActive,
+          triggerConfig,
+          conditionConfig,
+          actionConfig,
+        }}
+      />
+    );
   }
 
   return (

@@ -13,6 +13,13 @@ import {
   isLiveMetaEnabled,
   isWebhookVerifyTokenConfigured,
 } from "@/lib/meta/config";
+import {
+  getFacebookGraphApiVersion,
+  getFacebookVerifyToken,
+  isFacebookAppSecretConfigured,
+  isFacebookVerifyTokenConfigured,
+  isLiveFacebookEnabled,
+} from "@/lib/meta/facebook/config";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -37,10 +44,74 @@ function resolveRequestOrigin(request: NextRequest): string {
  * Never exposes META_VERIFY_TOKEN or META_APP_SECRET.
  */
 export async function GET(request: NextRequest) {
+  const { searchParams } = new URL(request.url, "http://localhost");
+  const isFacebook = searchParams.get("platform")?.toLowerCase() === "facebook";
+  const origin = resolveRequestOrigin(request);
+
+  if (isFacebook) {
+    const verifyTokenConfigured = isFacebookVerifyTokenConfigured();
+    const appSecretConfigured = isFacebookAppSecretConfigured();
+    const liveMetaEnabled = isLiveFacebookEnabled();
+
+    let realWebhookEventsCount = 0;
+    let lastWebhookReceivedAt: string | null = null;
+    let connectedAccountCount = 0;
+
+    try {
+      const user = (await getCurrentUser()) || (await getOrCreateDemoSession());
+      const [count, latestEvent, pageCount] = await Promise.all([
+        prisma.webhookEvent.count({
+          where: {
+            workspaceId: user.workspaceId,
+            platform: "FACEBOOK",
+          },
+        }),
+        prisma.webhookEvent.findFirst({
+          where: {
+            workspaceId: user.workspaceId,
+            platform: "FACEBOOK",
+          },
+          orderBy: { createdAt: "desc" },
+          select: { createdAt: true },
+        }),
+        prisma.facebookPage.count({
+          where: {
+            workspaceId: user.workspaceId,
+            isActive: true,
+          },
+        }),
+      ]);
+      realWebhookEventsCount = count;
+      lastWebhookReceivedAt = latestEvent?.createdAt?.toISOString() || null;
+      connectedAccountCount = pageCount;
+    } catch {
+      // DB unreachable fallback
+    }
+
+    const subscriptionStatus = !verifyTokenConfigured || !appSecretConfigured
+      ? "INCOMPLETE_CONFIG"
+      : realWebhookEventsCount > 0
+      ? "ACTIVE_RECEIVING"
+      : "CONFIGURED_AWAITING_EVENTS";
+
+    return NextResponse.json({
+      platform: "FACEBOOK",
+      callbackUrl: `${origin}/api/webhooks/facebook`,
+      verifyTokenConfigured,
+      appSecretConfigured,
+      liveMetaEnabled,
+      loginProvider: "facebook",
+      apiVersion: getFacebookGraphApiVersion(),
+      realWebhookEventsCount,
+      lastWebhookReceivedAt,
+      connectedAccountCount,
+      subscriptionStatus,
+    });
+  }
+
   const verifyTokenConfigured = isWebhookVerifyTokenConfigured();
   const appSecretConfigured = isAppSecretConfigured();
   const liveMetaEnabled = isLiveMetaEnabled();
-  const origin = resolveRequestOrigin(request);
 
   let realWebhookEventsCount = 0;
   let lastWebhookReceivedAt: string | null = null;
@@ -52,12 +123,14 @@ export async function GET(request: NextRequest) {
       prisma.webhookEvent.count({
         where: {
           workspaceId: user.workspaceId,
+          platform: "INSTAGRAM",
           eventId: { not: SEED_WEBHOOK_EVENT_ID },
         },
       }),
       prisma.webhookEvent.findFirst({
         where: {
           workspaceId: user.workspaceId,
+          platform: "INSTAGRAM",
           eventId: { not: SEED_WEBHOOK_EVENT_ID },
         },
         orderBy: { createdAt: "desc" },
@@ -85,6 +158,7 @@ export async function GET(request: NextRequest) {
     : "CONFIGURED_AWAITING_EVENTS";
 
   return NextResponse.json({
+    platform: "INSTAGRAM",
     callbackUrl: `${origin}/api/webhooks/instagram`,
     verifyTokenConfigured,
     appSecretConfigured,
@@ -106,12 +180,17 @@ export async function GET(request: NextRequest) {
  */
 export async function POST(request: NextRequest) {
   const body = await request.json().catch(() => ({}));
+  const isFacebook =
+    typeof body.platform === "string" && body.platform.toLowerCase() === "facebook";
+  const endpointPath = isFacebook ? "/api/webhooks/facebook" : "/api/webhooks/instagram";
+  const tokenEnvName = isFacebook ? "FACEBOOK_VERIFY_TOKEN" : "META_VERIFY_TOKEN";
+
   const suppliedToken =
     typeof body.verifyToken === "string" && body.verifyToken.trim().length > 0
       ? body.verifyToken.trim()
       : null;
 
-  const serverToken = getWebhookVerifyToken();
+  const serverToken = isFacebook ? getFacebookVerifyToken() : getWebhookVerifyToken();
   const tokenToTest = suppliedToken || serverToken;
 
   if (!tokenToTest) {
@@ -120,9 +199,8 @@ export async function POST(request: NextRequest) {
         success: false,
         verifiedAt: new Date().toISOString(),
         status: "VERIFICATION_FAILED",
-        endpoint: "/api/webhooks/instagram",
-        error:
-          "META_VERIFY_TOKEN is not configured on the server. Set META_VERIFY_TOKEN in your environment variables or enter a token to test.",
+        endpoint: endpointPath,
+        error: `${tokenEnvName} is not configured on the server. Set ${tokenEnvName} in your environment variables or enter a token to test.`,
       },
       { status: 400 }
     );
@@ -130,7 +208,7 @@ export async function POST(request: NextRequest) {
 
   const origin = resolveRequestOrigin(request);
   const testChallenge = "challenge_ping_" + crypto.randomBytes(6).toString("hex");
-  const targetUrl = new URL("/api/webhooks/instagram", origin);
+  const targetUrl = new URL(endpointPath, origin);
   targetUrl.searchParams.set("hub.mode", "subscribe");
   targetUrl.searchParams.set("hub.verify_token", tokenToTest);
   targetUrl.searchParams.set("hub.challenge", testChallenge);
@@ -154,12 +232,12 @@ export async function POST(request: NextRequest) {
       exactChallengeMatch,
       challengeReceived: exactChallengeMatch ? responseText : undefined,
       status: exactChallengeMatch ? "ENDPOINT_HANDSHAKE_OK" : "VERIFICATION_FAILED",
-      endpoint: "/api/webhooks/instagram",
+      endpoint: endpointPath,
       testedOrigin: origin,
       usedSuppliedToken: Boolean(suppliedToken),
       error: exactChallengeMatch
         ? undefined
-        : `Endpoint returned HTTP ${response.status}. Ensure META_VERIFY_TOKEN on the deployed server matches the Verify Token in Meta Developer Portal.`,
+        : `Endpoint returned HTTP ${response.status}. Ensure ${tokenEnvName} on the deployed server matches the Verify Token in Meta Developer Portal.`,
     });
   } catch (err) {
     return NextResponse.json(
@@ -167,9 +245,9 @@ export async function POST(request: NextRequest) {
         success: false,
         verifiedAt: new Date().toISOString(),
         status: "VERIFICATION_FAILED",
-        endpoint: "/api/webhooks/instagram",
+        endpoint: endpointPath,
         testedOrigin: origin,
-        error: `HTTP request to ${origin}/api/webhooks/instagram failed: ${(err as Error).message}`,
+        error: `HTTP request to ${origin}${endpointPath} failed: ${(err as Error).message}`,
       },
       { status: 502 }
     );

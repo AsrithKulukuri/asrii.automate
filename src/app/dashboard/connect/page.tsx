@@ -18,6 +18,9 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import { InstagramIcon } from "@/components/icons/InstagramIcon";
+import { FacebookIcon } from "@/components/icons/FacebookIcon";
+import { FacebookConnectPanel } from "@/components/connect/FacebookConnectPanel";
+import { usePlatform } from "@/components/providers/PlatformProvider";
 
 interface AccountData {
   id: string;
@@ -58,6 +61,11 @@ const SCOPE_DESCRIPTIONS: Record<string, string> = {
 
 function ConnectContent() {
   const searchParams = useSearchParams();
+  const { platform, setPlatform, refreshPlatformConnections } = usePlatform();
+  const urlPlatform = searchParams.get("platform")?.toUpperCase();
+  const activeTab: "INSTAGRAM" | "FACEBOOK" =
+    urlPlatform === "FACEBOOK" || urlPlatform === "INSTAGRAM" ? urlPlatform : platform;
+
   const [account, setAccount] = useState<AccountData | null>(null);
   const [capabilities, setCapabilities] = useState<CapabilitiesData | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -68,10 +76,10 @@ function ConnectContent() {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isDisconnecting, setIsDisconnecting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(
-    searchParams.get("error")
+    activeTab === "INSTAGRAM" ? searchParams.get("error") : null
   );
   const [successMessage, setSuccessMessage] = useState<string | null>(
-    searchParams.get("connected") === "oauth"
+    activeTab === "INSTAGRAM" && searchParams.get("connected") === "oauth"
       ? "Instagram account connected via Official Meta OAuth and token encrypted with AES-256-GCM!"
       : null
   );
@@ -88,6 +96,7 @@ function ConnectContent() {
       } else {
         setAccount(null);
       }
+      await refreshPlatformConnections();
     } catch {
       setAccount(null);
     }
@@ -233,15 +242,55 @@ function ConnectContent() {
 
   return (
     <div className="space-y-8 max-w-4xl">
-      <div>
-        <h1 className="text-2xl font-bold tracking-tight text-[#F5F5F5]">
-          Meta Instagram Connection
-        </h1>
-        <p className="text-sm text-[#A3A3A3] mt-1">
-          Connect your Instagram Professional (Business or Creator) account via official Meta Graph API{" "}
-          {capabilities?.apiVersion || "v21.0"}.
-        </p>
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight text-[#F5F5F5]">
+            {activeTab === "FACEBOOK"
+              ? "Integrations — Facebook Pages"
+              : "Integrations — Instagram Accounts"}
+          </h1>
+          <p className="text-sm text-[#A3A3A3] mt-1">
+            {activeTab === "FACEBOOK"
+              ? "Connect and manage Facebook Pages (e.g. roadfacing.com) for Messenger & Page comment automation."
+              : `Connect your Instagram Professional (Business or Creator) account via official Meta Graph API ${
+                  capabilities?.apiVersion || "v21.0"
+                }.`}
+          </p>
+        </div>
+
+        {/* Integrations Platform Tabs */}
+        <div className="flex items-center gap-1 p-1 rounded-xl bg-[#111111] border border-[#222222] self-start">
+          <button
+            type="button"
+            onClick={() => setPlatform("INSTAGRAM")}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+              activeTab === "INSTAGRAM"
+                ? "bg-[#222222] text-[#F5F5F5]"
+                : "text-[#737373] hover:text-[#D4D4D4]"
+            }`}
+          >
+            <InstagramIcon className="w-3.5 h-3.5 text-[#F472B6]" />
+            <span>Instagram</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setPlatform("FACEBOOK")}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+              activeTab === "FACEBOOK"
+                ? "bg-[#222222] text-[#F5F5F5]"
+                : "text-[#737373] hover:text-[#D4D4D4]"
+            }`}
+          >
+            <FacebookIcon className="w-3.5 h-3.5 text-[#60A5FA]" />
+            <span>Facebook Pages</span>
+          </button>
+        </div>
       </div>
+
+      {activeTab === "FACEBOOK" ? (
+        <FacebookConnectPanel />
+      ) : (
+        <>
 
       <div className="flex flex-wrap items-center gap-3">
         <Button onClick={() => setIsModalOpen(true)} leftIcon={<Key className="w-4 h-4" />}>
@@ -573,6 +622,8 @@ function ConnectContent() {
           </div>
         </form>
       </Modal>
+        </>
+      )}
     </div>
   );
 }

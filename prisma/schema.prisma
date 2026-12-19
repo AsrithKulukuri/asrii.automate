@@ -30,13 +30,15 @@ model Workspace {
   ownerId   String
   createdAt DateTime @default(now())
 
-  members           WorkspaceMember[]
-  connectedAccounts ConnectedAccount[]
-  workflows         Workflow[]
-  webhookEvents     WebhookEvent[]
-  contacts          Contact[]
-  messageLogs       MessageLog[]
-  auditLogs         AuditLog[]
+  members                WorkspaceMember[]
+  connectedAccounts      ConnectedAccount[]
+  facebookPages          FacebookPage[]
+  workflows              Workflow[]
+  webhookEvents          WebhookEvent[]
+  contacts               Contact[]
+  messageLogs            MessageLog[]
+  messengerConversations MessengerConversation[]
+  auditLogs              AuditLog[]
 
   @@schema("asrii")
   @@map("workspaces")
@@ -60,6 +62,7 @@ model WorkspaceMember {
 model ConnectedAccount {
   id                   String    @id @default(uuid())
   workspaceId          String
+  platform             String    @default("INSTAGRAM") // INSTAGRAM
   igUserId             String
   igUsername           String
   igName               String?
@@ -83,23 +86,81 @@ model ConnectedAccount {
   @@map("connected_accounts")
 }
 
+model FacebookPage {
+  id                   String    @id @default(uuid())
+  workspaceId          String
+  pageId               String
+  pageName             String
+  pageCategory         String?
+  pictureUrl           String?
+  encryptedAccessToken String
+  iv                   String
+  authTag              String
+  tokenExpiresAt       DateTime?
+  scopes               String    @default("pages_messaging,pages_manage_metadata,pages_show_list,pages_read_engagement")
+  isActive             Boolean   @default(true)
+  isDefault            Boolean   @default(false)
+  healthStatus         String    @default("HEALTHY") // HEALTHY, WARNING, EXPIRED, REVOKED
+  isDeveloperToken     Boolean   @default(false)
+  webhookSubscribed    Boolean   @default(false)
+  subscribedFields     String    @default("")
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  workspace Workspace  @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  workflows Workflow[]
+
+  @@unique([workspaceId, pageId])
+  @@index([pageId, isActive])
+  @@schema("asrii")
+  @@map("facebook_pages")
+}
+
+model MessengerConversation {
+  id                String    @id @default(uuid())
+  workspaceId       String
+  pageId            String
+  senderPsid        String
+  senderName        String?
+  lastUserMessageAt DateTime?
+  lastBotReplyAt    DateTime?
+  messageCount      Int       @default(0)
+  handedOverToHuman Boolean   @default(false)
+  handoverReason    String?
+  handedOverAt      DateTime?
+  tags              String    @default("[]")
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, pageId, senderPsid])
+  @@index([pageId, senderPsid])
+  @@schema("asrii")
+  @@map("messenger_conversations")
+}
+
 model Workflow {
   id                 String   @id @default(uuid())
   workspaceId        String
+  platform           String   @default("INSTAGRAM") // INSTAGRAM, FACEBOOK
   connectedAccountId String?
+  facebookPageId     String?
   name               String
   description        String?
   isActive           Boolean  @default(true)
-  triggerConfig      String   @default("{}") // JSON string: { type: "COMMENT_RECEIVED", postId: null }
-  conditionConfig    String   @default("{}") // JSON string: { matchType: "CONTAINS_ANY", keywords: [], excludedKeywords: [], caseSensitive: false }
-  actionConfig       String   @default("{}") // JSON string: { type: "PRIVATE_REPLY", template: "..." }
+  triggerConfig      String   @default("{}") // JSON string
+  conditionConfig    String   @default("{}") // JSON string
+  actionConfig       String   @default("{}") // JSON string
   createdAt          DateTime @default(now())
   updatedAt          DateTime @updatedAt
 
   workspace        Workspace           @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   connectedAccount ConnectedAccount?   @relation(fields: [connectedAccountId], references: [id], onDelete: SetNull)
+  facebookPage     FacebookPage?       @relation(fields: [facebookPageId], references: [id], onDelete: SetNull)
   executions       WorkflowExecution[]
 
+  @@index([workspaceId, platform, isActive])
   @@schema("asrii")
   @@map("workflows")
 }
@@ -107,10 +168,11 @@ model Workflow {
 model WorkflowExecution {
   id             String   @id @default(uuid())
   workflowId     String
+  platform       String   @default("INSTAGRAM") // INSTAGRAM, FACEBOOK
   triggerEventId String?
   status         String   // SUCCESS, FAILED, SKIPPED, UNSUPPORTED
   mode           String   // MOCK, LIVE
-  inputPayload   String   // JSON string of event (post_id, comment_id, text, username)
+  inputPayload   String   // JSON string of event
   executionLogs  String   // JSON string array of steps
   durationMs     Int      @default(0)
   errorMessage   String?
@@ -119,6 +181,7 @@ model WorkflowExecution {
   workflow    Workflow     @relation(fields: [workflowId], references: [id], onDelete: Cascade)
   messageLogs MessageLog[]
 
+  @@index([workflowId, platform, createdAt])
   @@schema("asrii")
   @@map("workflow_executions")
 }
@@ -126,6 +189,7 @@ model WorkflowExecution {
 model WebhookEvent {
   id          String   @id @default(uuid())
   workspaceId String
+  platform    String   @default("INSTAGRAM") // INSTAGRAM, FACEBOOK
   eventId     String   @unique
   objectType  String   @default("instagram")
   rawPayload  String   // JSON string
@@ -135,6 +199,7 @@ model WebhookEvent {
 
   workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
 
+  @@index([workspaceId, platform, createdAt])
   @@schema("asrii")
   @@map("webhook_events")
 }
@@ -142,6 +207,8 @@ model WebhookEvent {
 model Contact {
   id                String    @id @default(uuid())
   workspaceId       String
+  platform          String    @default("INSTAGRAM") // INSTAGRAM, FACEBOOK
+  pageId            String?
   igScopedId        String
   username          String?
   tags              String    @default("[]") // JSON string
@@ -150,6 +217,7 @@ model Contact {
   workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
 
   @@unique([workspaceId, igScopedId])
+  @@index([workspaceId, platform])
   @@schema("asrii")
   @@map("contacts")
 }
@@ -157,10 +225,12 @@ model Contact {
 model MessageLog {
   id                  String   @id @default(uuid())
   workspaceId         String
+  platform            String   @default("INSTAGRAM") // INSTAGRAM, FACEBOOK
+  facebookPageId      String?
   workflowExecutionId String?
   recipientId         String
   commentId           String?
-  messageType         String   @default("PRIVATE_REPLY") // PRIVATE_REPLY, DIRECT_MESSAGE
+  messageType         String   @default("PRIVATE_REPLY") // PRIVATE_REPLY, DIRECT_MESSAGE, MESSENGER_REPLY, MESSENGER_WELCOME, MESSENGER_DEFAULT, MESSENGER_HANDOVER, FACEBOOK_COMMENT_REPLY, FACEBOOK_PRIVATE_REPLY
   messageContent      String
   metaMessageId       String?
   status              String   @default("SENT") // SENT, FAILED, RATE_LIMITED, UNSUPPORTED
@@ -170,6 +240,7 @@ model MessageLog {
   workspace Workspace          @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   execution WorkflowExecution? @relation(fields: [workflowExecutionId], references: [id], onDelete: SetNull)
 
+  @@index([workspaceId, platform, sentAt])
   @@schema("asrii")
   @@map("message_logs")
 }

@@ -9,6 +9,13 @@ import {
   isLiveMetaEnabled,
   isWebhookVerifyTokenConfigured,
 } from "@/lib/meta/config";
+import {
+  getFacebookAppId,
+  getFacebookGraphApiVersion,
+  isFacebookAppSecretConfigured,
+  isFacebookVerifyTokenConfigured,
+  isLiveFacebookEnabled,
+} from "@/lib/meta/facebook/config";
 
 export const dynamic = "force-dynamic";
 
@@ -69,6 +76,19 @@ export async function GET() {
       !hasMetaAppId || !hasMetaSecret || !hasVerifyToken
         ? "Meta credentials incomplete; verify META_APP_ID, META_APP_SECRET, and META_VERIFY_TOKEN."
         : `Configured (${getMetaLoginProvider()}, ${getMetaApiVersion()}, liveDispatch=${isLiveMetaEnabled()})`,
+  };
+
+  // 4. Facebook Messenger & Page Integration Check
+  const hasFbAppId = Boolean(getFacebookAppId());
+  const hasFbSecret = isFacebookAppSecretConfigured();
+  const hasFbVerifyToken = isFacebookVerifyTokenConfigured();
+
+  checks.facebookIntegration = {
+    status: hasFbAppId && hasFbSecret && hasFbVerifyToken ? "UP" : "WARNING",
+    message:
+      !hasFbAppId || !hasFbSecret || !hasFbVerifyToken
+        ? "Facebook credentials incomplete; verify FACEBOOK_APP_ID/META_APP_ID, FACEBOOK_APP_SECRET/META_APP_SECRET, and FACEBOOK_VERIFY_TOKEN."
+        : `Configured (facebook, ${getFacebookGraphApiVersion()}, liveDispatch=${isLiveFacebookEnabled()})`,
   };
 
   const statusCode = overallHealthy ? 200 : 503;
