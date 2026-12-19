@@ -4,6 +4,7 @@ import {
   verifyWebhookHandshake,
   verifyWebhookSignature,
   parseInstagramCommentEvents,
+  summarizeWebhookPayload,
 } from "../lib/meta/webhooks";
 import { MetaWebhookPayload } from "../lib/meta/types";
 
@@ -99,5 +100,84 @@ describe("Meta Instagram Webhook Ingestion & Security", () => {
     const retry = parseInstagramCommentEvents(payload)[0];
     expect(retry.timestamp).toBe(1710000005000);
     expect(retry.eventId).toBe(first.eventId);
+  });
+
+  it("parses comment_id, live_comments, and Page feed comment payload variants", () => {
+    const variantsPayload = {
+      object: "instagram",
+      entry: [
+        {
+          id: "17841405620255773",
+          time: 1764536520,
+          changes: [
+            {
+              field: "comments",
+              value: {
+                comment_id: "17900000000000002",
+                text: "How much does this cost?",
+                from: { id: "1234567890", username: "customer.example" },
+                media: { id: "17800000000000003" },
+              },
+            },
+            {
+              field: "live_comments",
+              value: {
+                id: "17900000000000004",
+                text: "Link please!",
+                from: { id: "1234567891", username: "live_viewer" },
+                media: { id: "17800000000000005" },
+              },
+            },
+            {
+              field: "feed",
+              value: {
+                item: "comment",
+                verb: "add",
+                comment_id: "17900000000000006",
+                post_id: "17800000000000007",
+                message: "Price?",
+                sender_id: "1234567892",
+                sender_name: "feed_buyer",
+              },
+            },
+            {
+              field: "feed",
+              value: {
+                item: "like",
+                verb: "add",
+                post_id: "17800000000000007",
+              },
+            },
+          ],
+        },
+      ],
+    } as unknown as MetaWebhookPayload;
+
+    const events = parseInstagramCommentEvents(variantsPayload);
+    expect(events).toHaveLength(3);
+    expect(events[0]).toMatchObject({
+      accountId: "17841405620255773",
+      commentId: "17900000000000002",
+      postId: "17800000000000003",
+      username: "customer.example",
+      text: "How much does this cost?",
+      field: "comments",
+    });
+    expect(events[1]).toMatchObject({
+      commentId: "17900000000000004",
+      field: "live_comments",
+    });
+    expect(events[2]).toMatchObject({
+      commentId: "17900000000000006",
+      postId: "17800000000000007",
+      username: "feed_buyer",
+      text: "Price?",
+      field: "feed",
+    });
+
+    const summary = summarizeWebhookPayload(variantsPayload);
+    expect(summary.isValidStructure).toBe(true);
+    expect(summary.fields).toEqual(["comments", "live_comments", "feed"]);
+    expect(summary.entryIds).toEqual(["17841405620255773"]);
   });
 });

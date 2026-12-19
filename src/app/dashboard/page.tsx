@@ -1,6 +1,13 @@
 import Link from "next/link";
 import { prisma } from "@/lib/db";
 import { getCurrentUser, getOrCreateDemoSession } from "@/lib/auth";
+import {
+  SEED_WEBHOOK_EVENT_ID,
+  SIMULATED_DEMO_IG_USER_ID,
+  getMetaApiVersion,
+  isAppSecretConfigured,
+  isWebhookVerifyTokenConfigured,
+} from "@/lib/meta/config";
 import { Card, CardHeader } from "@/components/ui/Card";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
@@ -47,6 +54,9 @@ interface DashboardExecution {
 
 export default async function DashboardPage() {
   const user = (await getCurrentUser()) || (await getOrCreateDemoSession());
+  const apiVersion = getMetaApiVersion();
+  const webhookConfigReady =
+    isWebhookVerifyTokenConfigured() && isAppSecretConfigured();
 
   let account: DashboardAccount | null = null;
   let totalWorkflows = 0;
@@ -54,11 +64,16 @@ export default async function DashboardPage() {
   let totalExecutions = 0;
   let recentExecutions: DashboardExecution[] = [];
   let sentReplies = 0;
+  let realWebhookEventsCount = 0;
 
   try {
     const results = await Promise.all([
       prisma.connectedAccount.findFirst({
-        where: { workspaceId: user.workspaceId, isActive: true },
+        where: {
+          workspaceId: user.workspaceId,
+          isActive: true,
+          igUserId: { not: SIMULATED_DEMO_IG_USER_ID },
+        },
       }),
       prisma.workflow.count({ where: { workspaceId: user.workspaceId } }),
       prisma.workflow.count({ where: { workspaceId: user.workspaceId, isActive: true } }),
@@ -74,6 +89,12 @@ export default async function DashboardPage() {
       prisma.messageLog.count({
         where: { workspaceId: user.workspaceId, status: "SENT" },
       }),
+      prisma.webhookEvent.count({
+        where: {
+          workspaceId: user.workspaceId,
+          eventId: { not: SEED_WEBHOOK_EVENT_ID },
+        },
+      }),
     ]);
     account = results[0];
     totalWorkflows = results[1];
@@ -81,20 +102,10 @@ export default async function DashboardPage() {
     totalExecutions = results[3];
     recentExecutions = results[4];
     sentReplies = results[5];
+    realWebhookEventsCount = results[6];
   } catch (dbErr) {
     console.warn("[DashboardPage] DB query notice:", (dbErr as Error).message);
     if (user.isDemo) {
-      account = {
-        id: "acc_demo_01",
-        workspaceId: user.workspaceId,
-        igUserId: "17841400012345678",
-        igUsername: "asrii.official",
-        igName: "Asrii Automate Official",
-        profilePictureUrl: "https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=120&auto=format&fit=crop&q=80",
-        isActive: true,
-        healthStatus: "HEALTHY",
-        isDeveloperToken: true,
-      };
       totalWorkflows = 2;
       activeWorkflows = 2;
       totalExecutions = 2;
@@ -126,6 +137,18 @@ export default async function DashboardPage() {
     }
   }
 
+  const webhookStatusLabel = !webhookConfigReady
+    ? "Setup Needed"
+    : realWebhookEventsCount > 0
+    ? "Receiving"
+    : "Configured";
+
+  const webhookStatusDesc = !webhookConfigReady
+    ? "Missing verify token or app secret"
+    : realWebhookEventsCount > 0
+    ? `${realWebhookEventsCount} signed events ingested`
+    : `Graph API ${apiVersion} • awaiting events`;
+
   const metrics = [
     {
       title: "Active Workflows",
@@ -147,9 +170,9 @@ export default async function DashboardPage() {
     },
     {
       title: "Webhook Status",
-      value: "Active",
+      value: webhookStatusLabel,
       icon: Zap,
-      desc: "Graph API v21.0 listener",
+      desc: webhookStatusDesc,
     },
     {
       title: "Token Encryption",
@@ -198,8 +221,8 @@ export default async function DashboardPage() {
                   {account ? `@${account.igUsername}` : "No Instagram Account Connected"}
                 </h2>
                 {account ? (
-                  <Badge variant="success">
-                    <ShieldCheck className="w-3 h-3 mr-0.5" /> Active & Verified
+                  <Badge variant={account.healthStatus === "HEALTHY" ? "success" : "warning"}>
+                    <ShieldCheck className="w-3 h-3 mr-0.5" /> {account.healthStatus}
                   </Badge>
                 ) : (
                   <Badge variant="warning">Connection Required</Badge>
@@ -210,7 +233,7 @@ export default async function DashboardPage() {
               </div>
               <p className="text-xs text-[#A3A3A3] mt-1">
                 {account
-                  ? `Connected ID: ${account.igUserId} • Graph API v21.0 • AES-256 Encrypted Token`
+                  ? `Connected ID: ${account.igUserId} • Graph API ${apiVersion} • AES-256 Encrypted Token`
                   : "Connect an Instagram Professional account to receive comment webhooks and send permitted private replies."}
               </p>
             </div>

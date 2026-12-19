@@ -1,9 +1,12 @@
+import type { MetaLoginProvider } from "./config";
+
 // Official Meta Graph API v21.0 & Instagram Messaging Types
 
 export interface MetaOAuthResponse {
   access_token: string;
-  token_type: string;
+  token_type?: string;
   expires_in?: number;
+  user_id?: string | number;
 }
 
 export interface MetaDebugTokenData {
@@ -27,7 +30,11 @@ export interface InstagramAccountInfo {
   username: string;
   name?: string;
   profile_picture_url?: string;
-  account_type?: "BUSINESS" | "CREATOR" | "PERSONAL";
+  account_type?: "BUSINESS" | "CREATOR" | "MEDIA_CREATOR" | "PERSONAL" | string;
+  provider?: MetaLoginProvider;
+  appScopedId?: string;
+  facebookPageId?: string;
+  pageAccessToken?: string;
 }
 
 export interface FacebookPageAccount {
@@ -39,6 +46,16 @@ export interface FacebookPageAccount {
 
 export interface MetaAccountsResponse {
   data: FacebookPageAccount[];
+}
+
+export interface PermissionValidationResult {
+  valid: boolean;
+  provider: MetaLoginProvider;
+  grantedScopes: string[];
+  missingScopes: string[];
+  verifiedVia: "debug_token" | "me_permissions" | "capability_probes" | "unverified";
+  expiresAt?: Date | null;
+  error?: string;
 }
 
 export interface MetaPrivateReplyRequest {
@@ -91,7 +108,7 @@ export interface WebhookCommentChangeValue {
 }
 
 export interface WebhookChange {
-  field: "comments" | "feed" | "messages";
+  field: "comments" | "live_comments" | "feed" | "messages";
   value: WebhookCommentChangeValue | Record<string, unknown>;
 }
 

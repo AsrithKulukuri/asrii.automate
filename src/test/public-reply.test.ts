@@ -5,10 +5,10 @@ vi.mock("../lib/meta/api", () => ({ sendPrivateReply: vi.fn(), sendCommentReply:
 import { prisma } from "../lib/db";
 import { sendPrivateReply, sendCommentReply } from "../lib/meta/api";
 import { executeWorkflow, type ExecuteWorkflowInput } from "../lib/engine/executor";
-const input: ExecuteWorkflowInput = {workflowId: "wf", workspaceId: "ws", mode: "LIVE", event: {postId: "post", commentId: "comment", username: "customer", text: "link"}};
+const input: ExecuteWorkflowInput = {workflowId: "wf", workspaceId: "ws", mode: "LIVE", event: {postId: "17900000000000001", commentId: "17900000000000002", username: "customer", text: "link"}};
 beforeEach(() => {
   vi.resetAllMocks(); vi.stubEnv("ENABLE_LIVE_META", "true");
-  vi.mocked(prisma.workflow.findUnique).mockResolvedValue({id: "wf", workspaceId: "ws", name: "Link", isActive: true, triggerConfig: "{}", conditionConfig: JSON.stringify({matchType: "ANY_COMMENT"}), actionConfig: JSON.stringify({type: "PRIVATE_REPLY", template: "Here is your link"}), connectedAccount: {igUserId: "ig", igUsername: "owner", isActive: true, healthStatus: "HEALTHY"}} as never);
+  vi.mocked(prisma.workflow.findUnique).mockResolvedValue({id: "wf", workspaceId: "ws", name: "Link", isActive: true, triggerConfig: "{}", conditionConfig: JSON.stringify({matchType: "ANY_COMMENT"}), actionConfig: JSON.stringify({type: "PRIVATE_REPLY", template: "Here is your link"}), connectedAccount: {igUserId: "17841400000000001", igUsername: "owner", isActive: true, healthStatus: "HEALTHY"}} as never);
   vi.mocked(prisma.messageLog.findFirst).mockResolvedValue(null);
   vi.mocked(prisma.messageLog.create).mockResolvedValue({id: "log"} as never);
   vi.mocked(prisma.messageLog.update).mockResolvedValue({id: "log"} as never);
@@ -21,7 +21,7 @@ describe("Public acknowledgement after DM", () => {
   it("posts only after the DM succeeds", async () => {
     const result = await executeWorkflow(input);
     expect(result.status).toBe("SUCCESS");
-    expect(sendCommentReply).toHaveBeenCalledWith("comment", "Done! Sent you a DM 📩", "test-token");
+    expect(sendCommentReply).toHaveBeenCalledWith("17900000000000002", "Done! Sent you a DM 📩", "test-token");
     expect(vi.mocked(sendPrivateReply).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(sendCommentReply).mock.invocationCallOrder[0]);
   });
   it("does not post when the DM fails", async () => {

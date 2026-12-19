@@ -55,7 +55,7 @@ export async function seedDemoData() {
           igUserId: "17841400012345678",
         },
       },
-      update: {},
+      update: { isActive: false },
       create: {
         workspaceId: workspace.id,
         igUserId: "17841400012345678",
@@ -67,7 +67,7 @@ export async function seedDemoData() {
         authTag: encrypted.authTag,
         tokenExpiresAt: new Date(Date.now() + 60 * 24 * 60 * 60 * 1000), // 60 days
         scopes: "instagram_basic,instagram_manage_comments,instagram_manage_messages,pages_show_list,pages_read_engagement",
-        isActive: true,
+        isActive: false,
         healthStatus: "HEALTHY",
         isDeveloperToken: true,
       },

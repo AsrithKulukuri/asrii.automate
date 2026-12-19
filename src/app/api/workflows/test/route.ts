@@ -2,6 +2,13 @@ import { NextRequest, NextResponse } from "next/server";
 import { getCurrentUser, getOrCreateDemoSession } from "@/lib/auth";
 import { executeWorkflow } from "@/lib/engine/executor";
 import { prisma } from "@/lib/db";
+import {
+  isLiveMetaEnabled,
+  isMockOrDemoIdentifier,
+  isValidMetaResourceId,
+} from "@/lib/meta/config";
+
+export const dynamic = "force-dynamic";
 
 export async function POST(request: NextRequest) {
   try {
@@ -11,11 +18,12 @@ export async function POST(request: NextRequest) {
     const {
       workflowId,
       mode = "MOCK",
-      postId = "post_demo_001",
-      commentId = `comment_demo_${Date.now()}`,
-      username = "test_customer",
+      postId,
+      commentId,
+      username,
       text,
       confirmedLive = false,
+      createdTime,
     } = body;
 
     if (!workflowId) {
@@ -26,24 +34,84 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Comment text cannot be empty" }, { status: 400 });
     }
 
-    // Safety check: Live mode must be explicitly confirmed
-    if (mode === "LIVE" && !confirmedLive) {
-      return NextResponse.json(
-        { error: "Live execution requires explicit confirmation. Set confirmedLive=true." },
-        { status: 400 }
-      );
+    const normalizedMode = mode === "LIVE" ? "LIVE" : "MOCK";
+
+    if (normalizedMode === "LIVE") {
+      if (!confirmedLive) {
+        return NextResponse.json(
+          { error: "Live execution requires explicit confirmation. Set confirmedLive=true." },
+          { status: 400 }
+        );
+      }
+
+      if (!isLiveMetaEnabled()) {
+        return NextResponse.json(
+          {
+            error:
+              "Live Meta dispatch is disabled on the server (ENABLE_LIVE_META is not 'true'). Switch to MOCK mode or configure ENABLE_LIVE_META=true in Vercel.",
+          },
+          { status: 400 }
+        );
+      }
+
+      const cleanCommentId = typeof commentId === "string" ? commentId.trim() : "";
+      const cleanPostId = typeof postId === "string" ? postId.trim() : "";
+
+      if (!cleanCommentId || isMockOrDemoIdentifier(cleanCommentId) || !isValidMetaResourceId(cleanCommentId)) {
+        return NextResponse.json(
+          {
+            error:
+              "LIVE mode requires a genuine numeric Meta Comment ID (e.g. 17987654321098765). Mock or demo IDs such as comment_demo_1001 are not permitted.",
+          },
+          { status: 400 }
+        );
+      }
+
+      if (!cleanPostId || isMockOrDemoIdentifier(cleanPostId) || !isValidMetaResourceId(cleanPostId)) {
+        return NextResponse.json(
+          {
+            error:
+              "LIVE mode requires a genuine numeric Meta Post/Media ID (e.g. 17912345678901234). Mock or demo IDs such as post_demo_001 are not permitted.",
+          },
+          { status: 400 }
+        );
+      }
     }
+
+    const resolvedPostId =
+      normalizedMode === "LIVE"
+        ? String(postId).trim()
+        : typeof postId === "string" && postId.trim()
+        ? postId.trim()
+        : "post_demo_001";
+
+    const resolvedCommentId =
+      normalizedMode === "LIVE"
+        ? String(commentId).trim()
+        : typeof commentId === "string" && commentId.trim()
+        ? commentId.trim()
+        : `comment_demo_${Date.now()}`;
+
+    const resolvedUsername =
+      typeof username === "string" && username.trim()
+        ? username.trim().replace(/^@/, "")
+        : normalizedMode === "LIVE"
+        ? "instagram_user"
+        : "test_customer";
 
     const result = await executeWorkflow({
       workflowId,
       workspaceId: user.workspaceId,
-      mode: mode === "LIVE" ? "LIVE" : "MOCK",
+      mode: normalizedMode,
       event: {
-        postId: postId.trim(),
-        commentId: commentId.trim(),
-        username: username.trim().replace(/^@/, ""),
+        postId: resolvedPostId,
+        commentId: resolvedCommentId,
+        username: resolvedUsername,
         text: text.trim(),
-        createdTime: Date.now(),
+        createdTime:
+          typeof createdTime === "number" && Number.isFinite(createdTime)
+            ? createdTime
+            : Date.now(),
       },
     });
 
@@ -56,16 +124,16 @@ export async function POST(request: NextRequest) {
         targetType: "WORKFLOW",
         targetId: workflowId,
         metadata: JSON.stringify({
-          mode,
+          mode: normalizedMode,
           status: result.status,
-          username: username.trim(),
+          username: resolvedUsername,
         }),
       },
     });
 
     return NextResponse.json(result);
   } catch (error) {
-    console.error("Workflow test execution error:", error);
+    console.error("Workflow test execution error:", (error as Error).message);
     return NextResponse.json(
       { error: (error as Error).message || "Execution failed" },
       { status: 500 }

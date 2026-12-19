@@ -14,6 +14,8 @@ import {
   ShieldAlert,
   ChevronDown,
   ChevronUp,
+  CheckCircle2,
+  AlertTriangle,
 } from "lucide-react";
 
 interface WorkflowOption {
@@ -42,6 +44,31 @@ interface TestResult {
   errorMessage?: string;
 }
 
+interface ConnectedMetaState {
+  connected: boolean;
+  account: {
+    igUserId: string;
+    igUsername: string;
+    healthStatus: string;
+    missingPermissions?: string[];
+    tokenStatus?: string;
+  } | null;
+  capabilities?: {
+    liveMetaEnabled: boolean;
+    loginProvider: string;
+    apiVersion: string;
+  };
+}
+
+function isMockDemoString(value: string): boolean {
+  const trimmed = value.trim();
+  return (
+    !trimmed ||
+    /^(post|comment)_(demo|sample|mock|test)/i.test(trimmed) ||
+    /(^|_)(demo|mock|sample|placeholder)(_|$)/i.test(trimmed)
+  );
+}
+
 function PlaygroundContent() {
   const searchParams = useSearchParams();
   const initialWorkflowId = searchParams.get("workflowId");
@@ -50,6 +77,7 @@ function PlaygroundContent() {
   const [selectedWorkflowId, setSelectedWorkflowId] = useState(initialWorkflowId || "");
   const [mode, setMode] = useState<"MOCK" | "LIVE">("MOCK");
   const [isConfirmLiveModalOpen, setIsConfirmLiveModalOpen] = useState(false);
+  const [metaState, setMetaState] = useState<ConnectedMetaState | null>(null);
 
   // Form State
   const [postId, setPostId] = useState("post_demo_001");
@@ -63,62 +91,108 @@ function PlaygroundContent() {
   const [expandedSteps, setExpandedSteps] = useState<Record<number, boolean>>({});
 
   useEffect(() => {
-    async function loadWorkflows() {
+    async function loadData() {
       try {
-        const res = await fetch("/api/workflows");
-        const data = await res.json();
-        if (data.workflows && data.workflows.length > 0) {
-          setWorkflows(data.workflows);
+        const [wfRes, accRes] = await Promise.all([
+          fetch("/api/workflows"),
+          fetch("/api/meta/account"),
+        ]);
+        const wfData = await wfRes.json();
+        if (wfData.workflows && wfData.workflows.length > 0) {
+          setWorkflows(wfData.workflows);
           if (!selectedWorkflowId) {
-            setSelectedWorkflowId(data.workflows[0].id);
+            setSelectedWorkflowId(wfData.workflows[0].id);
           }
         }
+        const accData = await accRes.json();
+        setMetaState(accData);
       } catch (e) {
         console.error(e);
       }
     }
-    loadWorkflows();
+    loadData();
   }, [selectedWorkflowId]);
 
   const loadExample = (type: "PRICE" | "VIP" | "UNMATCHED" | "SPAM") => {
-    setPostId("post_demo_001");
-    setCommentId(`comment_demo_${Date.now().toString().slice(-4)}`);
+    // Never overwrite real Meta IDs with mock IDs when in LIVE mode
+    if (mode === "MOCK") {
+      setPostId("post_demo_001");
+      setCommentId(`comment_demo_${Date.now().toString().slice(-4)}`);
+    }
 
     switch (type) {
       case "PRICE":
-        setUsername("alex_tech");
+        if (mode === "MOCK") setUsername("alex_tech");
         setCommentText("What is the price of this SaaS?");
         break;
       case "VIP":
-        setUsername("elena_growth");
+        if (mode === "MOCK") setUsername("elena_growth");
         setCommentText("Can you share the VIP early access invite?");
         break;
       case "UNMATCHED":
-        setUsername("john_traveler");
+        if (mode === "MOCK") setUsername("john_traveler");
         setCommentText("Awesome background and visuals! Keep it up.");
         break;
       case "SPAM":
-        setUsername("bot_promo_99");
+        if (mode === "MOCK") setUsername("bot_promo_99");
         setCommentText("Check your price, this is a spam promo.");
         break;
     }
   };
 
   const handleModeChange = (newMode: "MOCK" | "LIVE") => {
+    setError(null);
+    setResult(null);
     if (newMode === "LIVE") {
       setIsConfirmLiveModalOpen(true);
     } else {
       setMode("MOCK");
+      if (!postId.trim()) setPostId("post_demo_001");
+      if (!commentId.trim()) setCommentId("comment_demo_1001");
+      if (!username.trim()) setUsername("test_customer");
     }
   };
 
+  const confirmEnableLiveMode = () => {
+    setMode("LIVE");
+    setIsConfirmLiveModalOpen(false);
+    // Strip demonstration values so mock IDs cannot accidentally be sent to Meta
+    if (isMockDemoString(postId)) setPostId("");
+    if (isMockDemoString(commentId)) setCommentId("");
+    if (username === "test_customer") setUsername("");
+  };
+
+  const liveValidationError = (() => {
+    if (mode !== "LIVE") return null;
+    if (!metaState?.capabilities?.liveMetaEnabled) {
+      return "Server ENABLE_LIVE_META is not enabled. Set ENABLE_LIVE_META=true in environment variables to run LIVE dispatch.";
+    }
+    if (!metaState?.connected || !metaState.account) {
+      return "No real Instagram Professional account is connected. Connect an account first.";
+    }
+    if (metaState.account.healthStatus !== "HEALTHY") {
+      return `Connected account @${metaState.account.igUsername} status is ${metaState.account.healthStatus}. Verify & refresh in Connect Meta.`;
+    }
+    if (isMockDemoString(commentId) || !/^\d{5,30}$/.test(commentId.trim())) {
+      return "Enter a genuine numeric Meta Comment ID (e.g. from an Instagram webhook event). Mock/demo IDs are blocked in LIVE mode.";
+    }
+    if (isMockDemoString(postId) || !/^\d{5,30}$/.test(postId.trim())) {
+      return "Enter a genuine numeric Meta Post/Media ID. Mock/demo IDs are blocked in LIVE mode.";
+    }
+    return null;
+  })();
+
   const executeTest = async (confirmedLive = false) => {
     if (!selectedWorkflowId) {
-      alert("Please select a workflow to test");
+      setError("Please select a workflow to test");
       return;
     }
     if (!commentText.trim()) {
-      alert("Please enter comment text");
+      setError("Please enter comment text");
+      return;
+    }
+    if (mode === "LIVE" && liveValidationError) {
+      setError(liveValidationError);
       return;
     }
 
@@ -133,9 +207,9 @@ function PlaygroundContent() {
         body: JSON.stringify({
           workflowId: selectedWorkflowId,
           mode,
-          postId,
-          commentId,
-          username,
+          postId: postId.trim(),
+          commentId: commentId.trim(),
+          username: username.trim(),
           text: commentText,
           confirmedLive: mode === "LIVE" ? confirmedLive : false,
         }),
@@ -164,7 +238,7 @@ function PlaygroundContent() {
             Testing Playground
           </h1>
           <p className="text-sm text-[#A3A3A3] mt-1">
-            Simulate Instagram comment events and inspect step-by-step execution rules in a safe sandbox.
+            Test workflows safely in Mock Mode with demo IDs, or dispatch real Meta API replies in Live Mode with genuine Instagram resource IDs.
           </p>
         </div>
 
@@ -195,6 +269,45 @@ function PlaygroundContent() {
         </div>
       </div>
 
+      {/* Live Mode Status Banner */}
+      {mode === "LIVE" && (
+        <div
+          className={`p-4 rounded-xl border text-xs flex items-start gap-2.5 ${
+            metaState?.connected && metaState?.capabilities?.liveMetaEnabled && metaState.account?.healthStatus === "HEALTHY"
+              ? "bg-[#064E3B]/25 border-[#065F46] text-[#6EE7B7]"
+              : "bg-[#7F1D1D]/25 border-[#991B1B] text-[#FCA5A5]"
+          }`}
+        >
+          {metaState?.connected && metaState?.capabilities?.liveMetaEnabled && metaState.account?.healthStatus === "HEALTHY" ? (
+            <>
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+              <div>
+                <span className="font-semibold">
+                  Live Dispatch Armed: @{metaState.account.igUsername} (ID: {metaState.account.igUserId})
+                </span>
+                <p className="text-[11px] opacity-90 mt-0.5">
+                  Requires genuine numeric Meta Post ID &amp; Comment ID from a real Instagram comment/webhook. Demo IDs are strictly rejected.
+                </p>
+              </div>
+            </>
+          ) : (
+            <>
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#EF4444]" />
+              <div>
+                <span className="font-semibold">Live Dispatch Prerequisites Not Met</span>
+                <p className="text-[11px] mt-0.5">
+                  {!metaState?.capabilities?.liveMetaEnabled
+                    ? "ENABLE_LIVE_META is not enabled on the server."
+                    : !metaState?.connected
+                    ? "No real Instagram account connected."
+                    : `Connected account health is ${metaState.account?.healthStatus}.`}
+                </p>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
       {/* Two-Column Testing Layout */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
         {/* Left Column: Event Generator */}
@@ -204,7 +317,7 @@ function PlaygroundContent() {
               <div className="flex items-center gap-2">
                 <Terminal className="w-4 h-4 text-[#A3A3A3]" />
                 <span className="text-xs font-semibold text-[#F5F5F5] uppercase tracking-wider font-mono">
-                  Simulate an Instagram Event
+                  {mode === "LIVE" ? "Live Meta Comment Event" : "Simulate an Instagram Event"}
                 </span>
               </div>
               <Badge variant={mode === "LIVE" ? "live" : "mock"}>
@@ -215,7 +328,7 @@ function PlaygroundContent() {
               {/* Preset Examples */}
               <div>
                 <label className="block text-[11px] font-mono text-[#737373] uppercase tracking-wider mb-1.5">
-                  Load Example Payload
+                  {mode === "LIVE" ? "Sample Comment Text Only" : "Load Example Payload"}
                 </label>
                 <div className="flex flex-wrap gap-1.5">
                   <button
@@ -281,7 +394,7 @@ function PlaygroundContent() {
                 />
               </div>
 
-              {/* Simulated Metadata */}
+              {/* Event Metadata */}
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-[#D4D4D4] mb-1">
@@ -291,17 +404,19 @@ function PlaygroundContent() {
                     type="text"
                     value={username}
                     onChange={(e) => setUsername(e.target.value)}
+                    placeholder={mode === "LIVE" ? "real_commenter_handle" : "test_customer"}
                     className="w-full px-3 py-2 rounded-lg bg-[#0A0A0A] border border-[#2B2B2B] text-xs font-mono text-[#F5F5F5] focus:outline-none focus:border-[#F5F5F5]"
                   />
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-[#D4D4D4] mb-1">
-                    Post ID
+                    {mode === "LIVE" ? "Real Meta Post ID *" : "Post ID"}
                   </label>
                   <input
                     type="text"
                     value={postId}
                     onChange={(e) => setPostId(e.target.value)}
+                    placeholder={mode === "LIVE" ? "e.g. 17912345678901234" : "post_demo_001"}
                     className="w-full px-3 py-2 rounded-lg bg-[#0A0A0A] border border-[#2B2B2B] text-xs font-mono text-[#F5F5F5] focus:outline-none focus:border-[#F5F5F5]"
                   />
                 </div>
@@ -309,12 +424,13 @@ function PlaygroundContent() {
 
               <div>
                 <label className="block text-xs font-medium text-[#D4D4D4] mb-1">
-                  Comment ID
+                  {mode === "LIVE" ? "Real Meta Comment ID *" : "Comment ID"}
                 </label>
                 <input
                   type="text"
                   value={commentId}
                   onChange={(e) => setCommentId(e.target.value)}
+                  placeholder={mode === "LIVE" ? "e.g. 17987654321098765" : "comment_demo_1001"}
                   className="w-full px-3 py-2 rounded-lg bg-[#0A0A0A] border border-[#2B2B2B] text-xs font-mono text-[#F5F5F5] focus:outline-none focus:border-[#F5F5F5]"
                 />
               </div>
@@ -366,17 +482,36 @@ function PlaygroundContent() {
               )}
             </CardHeader>
             <CardContent>
-              {error && <p role="alert" className="mb-4 text-sm text-red-400">{error}</p>}
+              {error && (
+                <div role="alert" className="mb-4 p-3 rounded-lg bg-[#7F1D1D]/30 border border-[#991B1B] text-xs text-[#FCA5A5]">
+                  {error}
+                </div>
+              )}
               {!result ? (
                 <div className="p-12 text-center">
                   <Play className="w-8 h-8 text-[#404040] mx-auto mb-2" />
                   <div className="text-xs text-[#A3A3A3]">Playground Ready</div>
                   <p className="text-[11px] text-[#737373] mt-1 max-w-sm mx-auto">
-                    Click &quot;Run Mock Test&quot; to simulate webhook ingestion, condition matching, and private reply generation.
+                    {mode === "LIVE"
+                      ? "Enter genuine Meta Post and Comment IDs to test live Graph API dispatch."
+                      : 'Click "Run Mock Test" to simulate webhook ingestion, condition matching, and private reply generation.'}
                   </p>
                 </div>
               ) : (
                 <div className="space-y-6">
+                  {result.errorMessage && (
+                    <div className="p-3.5 rounded-lg bg-[#7F1D1D]/30 border border-[#991B1B] text-xs text-[#FCA5A5] space-y-1">
+                      <div className="font-semibold text-[#F87171]">
+                        {result.errorMessage}
+                      </div>
+                      {typeof result.responsePayload?.troubleshooting === "string" && (
+                        <p className="text-[11px] text-[#FECACA]">
+                          {result.responsePayload.troubleshooting}
+                        </p>
+                      )}
+                    </div>
+                  )}
+
                   {/* Step-by-Step Timeline */}
                   <div>
                     <h3 className="text-xs font-semibold text-[#A3A3A3] uppercase tracking-wider font-mono mb-3">
@@ -387,12 +522,13 @@ function PlaygroundContent() {
                         const isExpanded = Boolean(expandedSteps[idx]);
                         return (
                           <div key={idx} className="relative group">
-                            {/* Bullet icon */}
                             <div className="absolute -left-[23px] top-1 w-3.5 h-3.5 rounded-full bg-[#111111] border border-[#333333] flex items-center justify-center">
                               {step.status === "SUCCESS" ? (
                                 <div className="w-1.5 h-1.5 rounded-full bg-[#34D399]" />
                               ) : step.status === "SKIPPED" ? (
                                 <div className="w-1.5 h-1.5 rounded-full bg-[#A3A3A3]" />
+                              ) : step.status === "WARNING" ? (
+                                <div className="w-1.5 h-1.5 rounded-full bg-[#F59E0B]" />
                               ) : (
                                 <div className="w-1.5 h-1.5 rounded-full bg-[#EF4444]" />
                               )}
@@ -483,7 +619,7 @@ function PlaygroundContent() {
               When Live Mode is enabled, the backend will decrypt your stored token and call Meta&apos;s <code>/{`{ig-user-id}`}/messages</code> endpoint.
             </p>
             <p>
-              Remember: Meta strictly enforces 1 private reply per comment within a 7-day window.
+              Demo IDs (<code>post_demo_001</code>, <code>comment_demo_1001</code>) will be cleared and strictly blocked in Live Mode. Only genuine Meta numeric resource IDs are accepted.
             </p>
           </div>
 
@@ -498,10 +634,7 @@ function PlaygroundContent() {
             <Button
               variant="danger"
               size="sm"
-              onClick={() => {
-                setMode("LIVE");
-                setIsConfirmLiveModalOpen(false);
-              }}
+              onClick={confirmEnableLiveMode}
             >
               I Understand, Enable Live Mode
             </Button>

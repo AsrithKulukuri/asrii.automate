@@ -1,117 +1,134 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/db";
-import { encryptToken, maskToken } from "@/lib/crypto";
-import { fetchInstagramAccounts } from "@/lib/meta/api";
+import { cookies } from "next/headers";
 import { getCurrentUser, getOrCreateDemoSession } from "@/lib/auth";
+import {
+  AccountConnectionError,
+  connectInstagramAccountWithToken,
+} from "@/lib/meta/account-service";
+import { exchangeOAuthCodeForLongLivedToken } from "@/lib/meta/api";
+import {
+  getAppBaseUrl,
+  getMetaAppId,
+  getMetaAppSecret,
+  getMetaLoginProvider,
+  getMetaRedirectUri,
+} from "@/lib/meta/config";
 
+export const dynamic = "force-dynamic";
+export const runtime = "nodejs";
+
+/**
+ * GET /api/meta/connect
+ * Option A: Official Meta / Instagram OAuth Callback
+ */
+export async function GET(request: NextRequest) {
+  const origin = request.nextUrl?.origin || getAppBaseUrl();
+  const redirectTarget = new URL("/dashboard/connect", origin);
+
+  try {
+    const searchParams =
+      request.nextUrl?.searchParams ??
+      new URL(request.url, origin).searchParams;
+
+    const oauthError = searchParams.get("error_description") || searchParams.get("error");
+    if (oauthError) {
+      redirectTarget.searchParams.set("error", oauthError);
+      return NextResponse.redirect(redirectTarget);
+    }
+
+    const code = searchParams.get("code");
+    const state = searchParams.get("state");
+
+    const cookieStore = await cookies();
+    const expectedState = cookieStore.get("asrii_meta_oauth_state")?.value;
+
+    if (!state || !expectedState || state !== expectedState) {
+      redirectTarget.searchParams.set("error", "Invalid or expired OAuth state parameter. Please try again.");
+      return NextResponse.redirect(redirectTarget);
+    }
+
+    if (!code) {
+      redirectTarget.searchParams.set("error", "Authorization code was not returned by Meta.");
+      return NextResponse.redirect(redirectTarget);
+    }
+
+    const appId = getMetaAppId();
+    const appSecret = getMetaAppSecret();
+    if (!appId || !appSecret) {
+      redirectTarget.searchParams.set("error", "Meta App credentials (META_APP_ID / META_APP_SECRET) are not configured.");
+      return NextResponse.redirect(redirectTarget);
+    }
+
+    const provider = getMetaLoginProvider();
+    const redirectUri = getMetaRedirectUri(origin);
+    const exchanged = await exchangeOAuthCodeForLongLivedToken({
+      provider,
+      code,
+      appId,
+      appSecret,
+      redirectUri,
+    });
+
+    const user = (await getCurrentUser()) || (await getOrCreateDemoSession());
+    await connectInstagramAccountWithToken({
+      workspaceId: user.workspaceId,
+      userId: user.id,
+      accessToken: exchanged.accessToken,
+      expiresAt: exchanged.expiresAt,
+      isDeveloperToken: false,
+    });
+
+    const response = NextResponse.redirect(
+      new URL("/dashboard/connect?connected=oauth", origin)
+    );
+    response.cookies.delete("asrii_meta_oauth_state");
+    return response;
+  } catch (err) {
+    const msg =
+      err instanceof Error ? err.message : "OAuth connection failed";
+    redirectTarget.searchParams.set("error", msg);
+    const response = NextResponse.redirect(redirectTarget);
+    response.cookies.delete("asrii_meta_oauth_state");
+    return response;
+  }
+}
+
+/**
+ * POST /api/meta/connect
+ * Option B: Developer Token Connect
+ */
 export async function POST(request: NextRequest) {
   try {
     const user = (await getCurrentUser()) || (await getOrCreateDemoSession());
     const body = await request.json();
 
-    const { accessToken, igUserId } = body;
-    const isDeveloperToken = true;
+    const { accessToken, igUserId, igUsername } = body;
 
     if (!accessToken || typeof accessToken !== "string" || accessToken.trim() === "") {
       return NextResponse.json({ error: "Access token is required" }, { status: 400 });
     }
 
-    const cleanToken = accessToken.trim();
-    let discovered;
-    try {
-      const accounts = await fetchInstagramAccounts(cleanToken);
-      discovered = igUserId ? accounts.find((account) => account.id === igUserId) : accounts[0];
-      if (!discovered) throw new Error("Token does not grant access to this account");
-    } catch {
-      return NextResponse.json({ error: "Instagram could not verify this token/account. Generate a token using API setup with Instagram login and check the account ID." }, { status: 400 });
-    }
-    const verifiedAccount = {
-      igUserId: discovered.id,
-      igUsername: discovered.username,
-      igName: discovered.name || discovered.username,
-      profilePictureUrl: discovered.profile_picture_url,
-      scopes: process.env.META_LOGIN_PROVIDER === "facebook"
-        ? "instagram_basic,instagram_manage_comments,instagram_manage_messages"
-        : "instagram_business_basic,instagram_business_manage_comments,instagram_business_manage_messages",
-    };
-
-    // Encrypt token using AES-256-GCM before database persistence
-    const encrypted = encryptToken(cleanToken);
-
-    // Upsert connected account record
-    const account = await prisma.connectedAccount.upsert({
-      where: {
-        workspaceId_igUserId: {
-          workspaceId: user.workspaceId,
-          igUserId: verifiedAccount.igUserId,
-        },
-      },
-      update: {
-        igUsername: verifiedAccount.igUsername,
-        igName: verifiedAccount.igName,
-        profilePictureUrl: verifiedAccount.profilePictureUrl,
-        encryptedAccessToken: encrypted.encryptedAccessToken,
-        iv: encrypted.iv,
-        authTag: encrypted.authTag,
-        scopes: verifiedAccount.scopes,
-        isActive: true,
-        healthStatus: "HEALTHY",
-        isDeveloperToken: Boolean(isDeveloperToken),
-        updatedAt: new Date(),
-      },
-      create: {
-        workspaceId: user.workspaceId,
-        igUserId: verifiedAccount.igUserId,
-        igUsername: verifiedAccount.igUsername,
-        igName: verifiedAccount.igName,
-        profilePictureUrl: verifiedAccount.profilePictureUrl,
-        encryptedAccessToken: encrypted.encryptedAccessToken,
-        iv: encrypted.iv,
-        authTag: encrypted.authTag,
-        scopes: verifiedAccount.scopes,
-        isActive: true,
-        healthStatus: "HEALTHY",
-        isDeveloperToken: Boolean(isDeveloperToken),
-      },
+    const result = await connectInstagramAccountWithToken({
+      workspaceId: user.workspaceId,
+      userId: user.id,
+      accessToken,
+      igUserId: typeof igUserId === "string" ? igUserId : undefined,
+      igUsername: typeof igUsername === "string" ? igUsername : undefined,
+      isDeveloperToken: true,
     });
 
-    await prisma.connectedAccount.updateMany({
-      where: { workspaceId: user.workspaceId, id: { not: account.id } },
-      data: { isActive: false },
-    });
-
-    // Audit log
-    await prisma.auditLog.create({
-      data: {
-        workspaceId: user.workspaceId,
-        userId: user.id,
-        action: "ACCOUNT_CONNECTED",
-        targetType: "ACCOUNT",
-        targetId: account.id,
-        metadata: JSON.stringify({
-          igUsername: account.igUsername,
-          isDeveloperToken: account.isDeveloperToken,
-        }),
-      },
-    });
-
-    // Sanitized response: NEVER return raw token or encryption secrets
     return NextResponse.json({
       success: true,
-      account: {
-        id: account.id,
-        igUserId: account.igUserId,
-        igUsername: account.igUsername,
-        igName: account.igName,
-        profilePictureUrl: account.profilePictureUrl,
-        healthStatus: account.healthStatus,
-        isDeveloperToken: account.isDeveloperToken,
-        maskedToken: maskToken(cleanToken),
-        scopes: account.scopes.split(","),
-        createdAt: account.createdAt,
-      },
+      ...result,
     });
   } catch (error) {
+    if (error instanceof AccountConnectionError) {
+      return NextResponse.json(
+        { error: error.message, ...(error.details || {}) },
+        { status: error.statusCode }
+      );
+    }
+
     console.error("Connect Instagram failed:", error instanceof Error ? error.name : "Unknown error");
     return NextResponse.json(
       { error: "Failed to connect Instagram account" },

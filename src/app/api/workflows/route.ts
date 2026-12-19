@@ -151,7 +151,8 @@ export async function POST(request: NextRequest) {
     const parsed = WorkflowSchema.parse(body);
 
     const connectedAccount = await prisma.connectedAccount.findFirst({
-      where: { workspaceId: user.workspaceId, isActive: true },
+      where: { workspaceId: user.workspaceId, isActive: true, igUserId: { not: "17841400012345678" } },
+      orderBy: { updatedAt: "desc" },
     });
 
     const workflow = await prisma.workflow.create({

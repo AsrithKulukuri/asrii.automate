@@ -20,6 +20,7 @@ export default async function DashboardLayout({
       where: {
         workspaceId: user.workspaceId,
         isActive: true,
+        igUserId: { not: "17841400012345678" },
       },
       select: {
         igUsername: true,

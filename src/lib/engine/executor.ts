@@ -2,6 +2,15 @@ import { prisma } from "../db";
 import { decryptToken } from "../crypto";
 import { evaluateCommentCondition, renderMessageTemplate, ConditionConfig } from "./matcher";
 import { sendPrivateReply, sendCommentReply } from "../meta/api";
+import { classifyMetaError, type ClassifiedMetaError } from "../meta/errors";
+import {
+  SIMULATED_DEMO_IG_USER_ID,
+  getMetaApiVersion,
+  hasMessagingPermission,
+  isLiveMetaEnabled,
+  isMockOrDemoIdentifier,
+  isValidMetaResourceId,
+} from "../meta/config";
 
 export interface ExecutionStepLog {
   step: string;
@@ -39,7 +48,7 @@ export interface ExecutionResult {
 }
 
 export async function executeWorkflow(input: ExecuteWorkflowInput): Promise<ExecutionResult> {
-  if (input.mode === "LIVE" && process.env.ENABLE_LIVE_META !== "true") {
+  if (input.mode === "LIVE" && !isLiveMetaEnabled()) {
     throw new Error("Live dispatch is disabled for local testing. Use MOCK mode.");
   }
   const startTime = Date.now();
@@ -61,12 +70,20 @@ export async function executeWorkflow(input: ExecuteWorkflowInput): Promise<Exec
   }
 
   // Step 1: Input event received & normalized
-  recordStep("INPUT_RECEIVED", "SUCCESS", "Simulated or webhook event received and validated", {
-    postId: input.event.postId,
-    commentId: input.event.commentId,
-    username: input.event.username,
-    commentPreview: input.event.text.slice(0, 40),
-  });
+  recordStep(
+    "INPUT_RECEIVED",
+    "SUCCESS",
+    input.mode === "LIVE"
+      ? "Live Meta event received and normalized"
+      : "Simulated event received and validated",
+    {
+      mode: input.mode,
+      postId: input.event.postId,
+      commentId: input.event.commentId,
+      username: input.event.username,
+      commentPreview: input.event.text.slice(0, 40),
+    }
+  );
 
   // Step 2: Fetch workflow from database
   const workflow = await prisma.workflow.findUnique({
@@ -91,6 +108,12 @@ export async function executeWorkflow(input: ExecuteWorkflowInput): Promise<Exec
   recordStep("WORKFLOW_LOADED", "SUCCESS", `Loaded workflow "${workflow.name}"`, {
     isActive: workflow.isActive,
     workspaceId: workflow.workspaceId,
+  });
+  console.info("[Executor] Workflow loaded", {
+    workflowId: workflow.id,
+    workspaceId: workflow.workspaceId,
+    mode: input.mode,
+    isActive: workflow.isActive,
   });
 
   // Step 3: Check active status
@@ -140,6 +163,12 @@ export async function executeWorkflow(input: ExecuteWorkflowInput): Promise<Exec
       matchType: conditionConfig.matchType,
       reason: matchResult.reason,
     });
+    console.info("[Executor] Keyword/condition skipped", {
+      workflowId: workflow.id,
+      matched: false,
+      matchType: conditionConfig.matchType,
+      reason: matchResult.reason,
+    });
 
     const durationMs = Date.now() - startTime;
 
@@ -179,6 +208,12 @@ export async function executeWorkflow(input: ExecuteWorkflowInput): Promise<Exec
     matchedKeyword: matchResult.matchedKeyword,
     matchType: conditionConfig.matchType,
   });
+  console.info("[Executor] Keyword/condition matched", {
+    workflowId: workflow.id,
+    matched: true,
+    matchType: conditionConfig.matchType,
+    matchedKeyword: matchResult.matchedKeyword || null,
+  });
 
   // Step 5: Render Message Template
   let messageText = renderMessageTemplate(actionConfig.template, {
@@ -188,10 +223,15 @@ export async function executeWorkflow(input: ExecuteWorkflowInput): Promise<Exec
 
   // Meta Instagram Messaging Rule: Max 1,000 characters per message
   if (messageText.length > 1000) {
-    recordStep("MESSAGE_TRUNCATED", "WARNING", `Message length (${messageText.length}) exceeds Meta 1,000 character limit. Safely truncated to comply with API standards.`, {
-      originalLength: messageText.length,
-      truncatedLength: 1000,
-    });
+    recordStep(
+      "MESSAGE_TRUNCATED",
+      "WARNING",
+      `Message length (${messageText.length}) exceeds Meta 1,000 character limit. Safely truncated to comply with API standards.`,
+      {
+        originalLength: messageText.length,
+        truncatedLength: 1000,
+      }
+    );
     messageText = messageText.slice(0, 997) + "...";
   }
 
@@ -199,16 +239,26 @@ export async function executeWorkflow(input: ExecuteWorkflowInput): Promise<Exec
     characterCount: messageText.length,
     renderedPreview: messageText.slice(0, 60) + (messageText.length > 60 ? "..." : ""),
   });
+  console.info("[Executor] Message composed", {
+    workflowId: workflow.id,
+    characterCount: messageText.length,
+    actionType: actionConfig.type,
+  });
 
   // Step 6: Policy Validation (Meta Rules)
   // Check 7-day rule for private replies
   if (input.event.createdTime) {
     const ageInDays = (Date.now() - input.event.createdTime) / (1000 * 60 * 60 * 24);
     if (ageInDays > 7) {
-      recordStep("POLICY_CHECK", "FAILED", "Meta Policy Violation: Comment was created more than 7 days ago. Private replies outside 7-day window are prohibited.", {
-        commentAgeDays: ageInDays.toFixed(1),
-        maxAllowedDays: 7,
-      });
+      recordStep(
+        "POLICY_CHECK",
+        "FAILED",
+        "Meta Policy Violation: Comment was created more than 7 days ago. Private replies outside 7-day window are prohibited.",
+        {
+          commentAgeDays: ageInDays.toFixed(1),
+          maxAllowedDays: 7,
+        }
+      );
 
       const durationMs = Date.now() - startTime;
       const execution = await prisma.workflowExecution.create({
@@ -251,10 +301,15 @@ export async function executeWorkflow(input: ExecuteWorkflowInput): Promise<Exec
   });
 
   if (existingReply) {
-    recordStep("POLICY_CHECK", "FAILED", "Meta Policy Violation: Comment has already received a private reply. Meta strictly allows 1 private reply per comment.", {
-      existingReplyId: existingReply.metaMessageId || existingReply.id,
-      sentAt: existingReply.sentAt,
-    });
+    recordStep(
+      "POLICY_CHECK",
+      "FAILED",
+      "Meta Policy Violation: Comment has already received a private reply. Meta strictly allows 1 private reply per comment.",
+      {
+        existingReplyId: existingReply.metaMessageId || existingReply.id,
+        sentAt: existingReply.sentAt,
+      }
+    );
 
     const durationMs = Date.now() - startTime;
     const execution = await prisma.workflowExecution.create({
@@ -286,7 +341,11 @@ export async function executeWorkflow(input: ExecuteWorkflowInput): Promise<Exec
     };
   }
 
-  recordStep("POLICY_VALIDATION", "SUCCESS", "Passed Meta Private Reply rules (within 7-day window, no duplicate reply detected)");
+  recordStep(
+    "POLICY_VALIDATION",
+    "SUCCESS",
+    "Passed Meta Private Reply rules (within 7-day window, no duplicate reply detected)"
+  );
 
   // Step 7: Action Execution (MOCK vs LIVE)
   let responsePayload: Record<string, unknown> = {};
@@ -296,11 +355,16 @@ export async function executeWorkflow(input: ExecuteWorkflowInput): Promise<Exec
 
   if (input.mode === "MOCK") {
     // Guaranteed: NO network call to Meta API in Mock Mode
-    recordStep("DISPATCH_MOCK", "SUCCESS", "Simulated private reply delivery. No live network call made to Meta Graph API.", {
-      mode: "MOCK_SIMULATION",
-      simulatedRecipient: input.event.commentId,
-      networkRequest: false,
-    });
+    recordStep(
+      "DISPATCH_MOCK",
+      "SUCCESS",
+      "Simulated private reply delivery. No live network call made to Meta Graph API.",
+      {
+        mode: "MOCK_SIMULATION",
+        simulatedRecipient: input.event.commentId,
+        networkRequest: false,
+      }
+    );
 
     recordStep("PUBLIC_COMMENT_REPLY_MOCK", "SUCCESS", "Simulated public reply: Done! Sent you a DM 📩");
     responsePayload = {
@@ -319,15 +383,138 @@ export async function executeWorkflow(input: ExecuteWorkflowInput): Promise<Exec
       simulatedAt: new Date().toISOString(),
     };
   } else {
-    // LIVE MODE: Call official Meta Graph API
-    recordStep("DISPATCH_LIVE", "INFO", "Dispatching live private reply via Meta Graph API v21.0...");
+    // LIVE MODE: Strict separation — validate real Meta resource IDs and account before calling Meta Graph API
+    const apiVersion = getMetaApiVersion();
+    let account = workflow.connectedAccount;
 
-    const account = workflow.connectedAccount;
-    if (!account || !account.isActive || account.healthStatus !== "HEALTHY") {
-      recordStep("DISPATCH_LIVE", "FAILED", "No Instagram account connected to this workflow");
+    // If workflow is unlinked or tied to the seeded simulated account, resolve the workspace's active real account
+    if (
+      (!account || account.igUserId === SIMULATED_DEMO_IG_USER_ID || !account.isActive) &&
+      typeof prisma.connectedAccount?.findFirst === "function"
+    ) {
+      if (input.connectedAccountId) {
+        account = await prisma.connectedAccount.findFirst({
+          where: {
+            id: input.connectedAccountId,
+            workspaceId: input.workspaceId,
+            isActive: true,
+            igUserId: { not: SIMULATED_DEMO_IG_USER_ID },
+          },
+        });
+      } else {
+        account = await prisma.connectedAccount.findFirst({
+          where: {
+            workspaceId: input.workspaceId,
+            isActive: true,
+            igUserId: { not: SIMULATED_DEMO_IG_USER_ID },
+          },
+          orderBy: { updatedAt: "desc" },
+        });
+      }
+    }
+
+    const failLiveValidation = (
+      category: string,
+      message: string,
+      troubleshooting: string,
+      extraDetails: Record<string, unknown> = {}
+    ) => {
       executionStatus = "FAILED";
-      errorMessage = "Connected Instagram account required for live execution";
+      errorMessage = message;
+      recordStep("DISPATCH_LIVE", "FAILED", message, {
+        category,
+        troubleshooting,
+        networkRequest: false,
+        ...extraDetails,
+      });
+      responsePayload = {
+        mode: "LIVE",
+        status: "FAILED",
+        category,
+        error: message,
+        troubleshooting,
+        networkRequest: false,
+      };
+    };
+
+    if (
+      isMockOrDemoIdentifier(input.event.commentId) ||
+      !isValidMetaResourceId(input.event.commentId)
+    ) {
+      failLiveValidation(
+        "INVALID_LIVE_INPUT",
+        `Mock or invalid Comment ID ("${input.event.commentId}") rejected in LIVE mode. Genuine numeric Meta Comment ID is required.`,
+        "Switch to MOCK mode for demonstration IDs, or trigger LIVE mode using a real Instagram comment ID from a webhook event."
+      );
+    } else if (
+      isMockOrDemoIdentifier(input.event.postId) ||
+      !isValidMetaResourceId(input.event.postId)
+    ) {
+      failLiveValidation(
+        "INVALID_LIVE_INPUT",
+        `Mock or invalid Post ID ("${input.event.postId}") rejected in LIVE mode. Genuine numeric Meta Media/Post ID is required.`,
+        "Provide a real numeric Instagram Post/Reel ID or switch to MOCK mode for sandbox tests."
+      );
+    } else if (!account || !account.isActive || account.igUserId === SIMULATED_DEMO_IG_USER_ID) {
+      failLiveValidation(
+        "NO_CONNECTED_ACCOUNT",
+        "No active real Instagram Professional account connected to this workspace for LIVE mode.",
+        "Connect an Instagram Professional account in Connect Meta before running LIVE automation."
+      );
+    } else if (!isValidMetaResourceId(account.igUserId)) {
+      failLiveValidation(
+        "INVALID_ACCOUNT_ID",
+        `Connected Instagram Account ID ("${account.igUserId}") is not a valid Meta Instagram Professional ID.`,
+        "Reconnect your Instagram account via Connect Meta so the verified Professional Account ID is saved."
+      );
+    } else if (
+      account.healthStatus === "EXPIRED" ||
+      (account.tokenExpiresAt && new Date(account.tokenExpiresAt).getTime() <= Date.now())
+    ) {
+      failLiveValidation(
+        "EXPIRED_TOKEN",
+        "Meta Access Token Expired: Reconnect or refresh your Instagram account token before dispatching LIVE replies.",
+        "Open Connect Meta and refresh your token or reconnect the account."
+      );
+    } else if (account.healthStatus === "REVOKED" || account.healthStatus !== "HEALTHY") {
+      failLiveValidation(
+        "UNHEALTHY_ACCOUNT",
+        `Connected Instagram account (@${account.igUsername}) has health status ${account.healthStatus}. Verify permissions and reconnect if needed.`,
+        "Open Connect Meta and click Verify Permissions & Refresh."
+      );
+    } else if (
+      typeof account.scopes === "string" &&
+      account.scopes.trim().length > 0 &&
+      !hasMessagingPermission(
+        account.scopes
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      )
+    ) {
+      failLiveValidation(
+        "MISSING_PERMISSIONS",
+        "Missing Meta API Permissions: Connected account lacks instagram_business_manage_messages / instagram_manage_messages permission.",
+        "Regenerate your Meta token with messaging permissions granted and reconnect the account."
+      );
     } else {
+      recordStep(
+        "DISPATCH_LIVE",
+        "INFO",
+        `Dispatching live private reply via Meta Graph API ${apiVersion}...`,
+        {
+          igUserId: account.igUserId,
+          igUsername: account.igUsername,
+          commentId: input.event.commentId,
+        }
+      );
+      console.info("[Executor] Meta API dispatch", {
+        workflowId: workflow.id,
+        igUserId: account.igUserId,
+        commentId: input.event.commentId,
+        apiVersion,
+      });
+
       try {
         const decryptedToken = decryptToken(
           account.encryptedAccessToken,
@@ -344,6 +531,12 @@ export async function executeWorkflow(input: ExecuteWorkflowInput): Promise<Exec
 
         recordStep("DISPATCH_LIVE", "SUCCESS", "Meta Graph API confirmed message delivery", {
           recipientId: metaResponse.recipient_id,
+          metaMessageId: metaResponse.message_id,
+        });
+        console.info("[Executor] Meta API response success", {
+          workflowId: workflow.id,
+          igUserId: account.igUserId,
+          commentId: input.event.commentId,
           metaMessageId: metaResponse.message_id,
         });
 
@@ -372,30 +565,90 @@ export async function executeWorkflow(input: ExecuteWorkflowInput): Promise<Exec
 
         // A failed public acknowledgement must not turn a delivered DM into a failed DM.
         try {
-          const publicReply = await sendCommentReply(input.event.commentId, "Done! Sent you a DM 📩", decryptedToken);
+          const publicReply = await sendCommentReply(
+            input.event.commentId,
+            "Done! Sent you a DM 📩",
+            decryptedToken
+          );
           responsePayload.publicReply = { status: "SUCCESS", commentId: publicReply.id };
-          recordStep("PUBLIC_COMMENT_REPLY", "SUCCESS", "Posted: Done! Sent you a DM 📩", { commentId: publicReply.id });
-        } catch {
-          responsePayload.publicReply = { status: "FAILED" };
-          recordStep("PUBLIC_COMMENT_REPLY", "WARNING", "DM sent, but the public comment reply failed. Check Instagram comment permissions and restrictions.");
+          recordStep("PUBLIC_COMMENT_REPLY", "SUCCESS", "Posted: Done! Sent you a DM 📩", {
+            commentId: publicReply.id,
+          });
+        } catch (pubErr: unknown) {
+          const pubClassified =
+            typeof pubErr === "object" && pubErr !== null && "title" in pubErr
+              ? (pubErr as ClassifiedMetaError)
+              : classifyMetaError(pubErr);
+          responsePayload.publicReply = {
+            status: "FAILED",
+            error: `${pubClassified.title}: ${pubClassified.description}`,
+          };
+          recordStep(
+            "PUBLIC_COMMENT_REPLY",
+            "WARNING",
+            "DM sent, but the public comment reply failed. Check Instagram comment permissions and restrictions.",
+            {
+              category: pubClassified.category,
+              rawCode: pubClassified.rawCode,
+              rawSubcode: pubClassified.rawSubcode,
+            }
+          );
         }
       } catch (err: unknown) {
         executionStatus = "FAILED";
-        const classified =
-          typeof err === "object" && err !== null && "title" in err
-            ? (err as unknown as { title: string; description: string })
-            : { title: "Meta API Call Failed", description: (err as Error).message };
+        const classified: ClassifiedMetaError =
+          typeof err === "object" && err !== null && "title" in err && "category" in err
+            ? (err as ClassifiedMetaError)
+            : classifyMetaError(err);
 
         errorMessage = `${classified.title}: ${classified.description}`;
+        console.error("[Executor] Meta API response failure", {
+          workflowId: workflow.id,
+          igUserId: account.igUserId,
+          commentId: input.event.commentId,
+          category: classified.category,
+          rawCode: classified.rawCode,
+          rawSubcode: classified.rawSubcode,
+          fbtraceId: classified.fbtraceId,
+        });
+
+        if (
+          (classified.category === "EXPIRED_TOKEN" || classified.category === "INVALID_TOKEN") &&
+          account.id &&
+          typeof prisma.connectedAccount?.update === "function"
+        ) {
+          const newHealth = classified.category === "EXPIRED_TOKEN" ? "EXPIRED" : "REVOKED";
+          await prisma.connectedAccount
+            .update({
+              where: { id: account.id },
+              data: { healthStatus: newHealth },
+            })
+            .catch(() => {});
+        }
 
         recordStep("DISPATCH_LIVE", "FAILED", errorMessage, {
-          classifiedError: classified,
+          classifiedError: {
+            category: classified.category,
+            title: classified.title,
+            description: classified.description,
+            troubleshooting: classified.troubleshooting,
+            rawCode: classified.rawCode,
+            rawSubcode: classified.rawSubcode,
+            fbtraceId: classified.fbtraceId,
+            isRetryable: classified.isRetryable,
+          },
         });
 
         responsePayload = {
           mode: "LIVE",
           status: "FAILED",
+          category: classified.category,
           error: errorMessage,
+          troubleshooting: classified.troubleshooting,
+          rawCode: classified.rawCode,
+          rawSubcode: classified.rawSubcode,
+          fbtraceId: classified.fbtraceId,
+          retryable: classified.isRetryable,
         };
       }
     }
@@ -424,10 +677,12 @@ export async function executeWorkflow(input: ExecuteWorkflowInput): Promise<Exec
 
   // Link message log with the newly created execution record
   if (createdMessageLogId) {
-    await prisma.messageLog.update({
-      where: { id: createdMessageLogId },
-      data: { workflowExecutionId: execution.id },
-    }).catch(() => {});
+    await prisma.messageLog
+      .update({
+        where: { id: createdMessageLogId },
+        data: { workflowExecutionId: execution.id },
+      })
+      .catch(() => {});
   }
 
   return {

@@ -1,6 +1,16 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { isVaultConfigured } from "@/lib/crypto";
+import {
+  getMetaApiVersion,
+  getMetaAppId,
+  getMetaLoginProvider,
+  isAppSecretConfigured,
+  isLiveMetaEnabled,
+  isWebhookVerifyTokenConfigured,
+} from "@/lib/meta/config";
+
+export const dynamic = "force-dynamic";
 
 const serverStartTime = Date.now();
 
@@ -8,6 +18,7 @@ const serverStartTime = Date.now();
  * GET /api/health
  * Production health and readiness monitoring endpoint.
  * Returns 200 OK if core services (database, vault) are operational.
+ * Never exposes secret values.
  */
 export async function GET() {
   const checks: Record<string, { status: "UP" | "DOWN" | "WARNING"; latencyMs?: number; message?: string }> = {};
@@ -16,7 +27,6 @@ export async function GET() {
   // 1. Database Health Check
   const dbStart = Date.now();
   try {
-    // Quick probe to verify database connectivity
     await prisma.workspace.count();
     checks.database = {
       status: "UP",
@@ -49,15 +59,16 @@ export async function GET() {
   }
 
   // 3. Meta API Configuration Check
-  const hasMetaAppId = Boolean(process.env.META_APP_ID && process.env.META_APP_ID !== "your_meta_app_id");
-  const hasMetaSecret = Boolean(process.env.META_APP_SECRET && process.env.META_APP_SECRET !== "your_meta_app_secret");
-  const hasVerifyToken = Boolean(process.env.META_VERIFY_TOKEN);
+  const hasMetaAppId = Boolean(getMetaAppId());
+  const hasMetaSecret = isAppSecretConfigured();
+  const hasVerifyToken = isWebhookVerifyTokenConfigured();
 
   checks.metaIntegration = {
     status: hasMetaAppId && hasMetaSecret && hasVerifyToken ? "UP" : "WARNING",
-    message: !hasMetaAppId || !hasMetaSecret
-      ? "Meta App credentials incomplete; live OAuth/webhooks require META_APP_ID and META_APP_SECRET."
-      : "Configured",
+    message:
+      !hasMetaAppId || !hasMetaSecret || !hasVerifyToken
+        ? "Meta credentials incomplete; verify META_APP_ID, META_APP_SECRET, and META_VERIFY_TOKEN."
+        : `Configured (${getMetaLoginProvider()}, ${getMetaApiVersion()}, liveDispatch=${isLiveMetaEnabled()})`,
   };
 
   const statusCode = overallHealthy ? 200 : 503;

@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, Suspense } from "react";
+import { useSearchParams } from "next/navigation";
 import { Card, CardHeader, CardContent } from "@/components/ui/Card";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
@@ -14,6 +15,7 @@ import {
   CheckCircle2,
   AlertTriangle,
   Lock,
+  ShieldAlert,
 } from "lucide-react";
 import { InstagramIcon } from "@/components/icons/InstagramIcon";
 
@@ -25,25 +27,62 @@ interface AccountData {
   profilePictureUrl?: string;
   healthStatus: string;
   isDeveloperToken: boolean;
+  tokenExpiresAt?: string | null;
+  tokenStatus?: "VALID" | "EXPIRING_SOON" | "EXPIRED";
   scopes: string[];
+  requiredScopes?: string[];
+  missingPermissions?: string[];
+  hasRequiredPermissions?: boolean;
+  provider?: "instagram" | "facebook";
   createdAt: string;
 }
 
-export default function ConnectPage() {
+interface CapabilitiesData {
+  liveMetaEnabled: boolean;
+  oauthConfigured: boolean;
+  loginProvider: "instagram" | "facebook";
+  apiVersion: string;
+  webhookVerifyTokenConfigured: boolean;
+}
+
+const SCOPE_DESCRIPTIONS: Record<string, string> = {
+  instagram_business_basic: "Read Instagram Professional profile information and ID (Instagram Login)",
+  instagram_business_manage_comments: "Read comments, post public acknowledgements, and receive comment webhooks",
+  instagram_business_manage_messages: "Send permitted private replies and DMs within Meta windows",
+  instagram_basic: "Read basic Instagram profile information and ID",
+  instagram_manage_comments: "Read comments and subscribe to comment webhook events",
+  instagram_manage_messages: "Send permitted private replies to comments within 7 days",
+  pages_show_list: "Show connected Facebook Pages linked to Instagram",
+  pages_read_engagement: "Read engagement and Page-linked Instagram metadata",
+};
+
+function ConnectContent() {
+  const searchParams = useSearchParams();
   const [account, setAccount] = useState<AccountData | null>(null);
+  const [capabilities, setCapabilities] = useState<CapabilitiesData | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [devToken, setDevToken] = useState("");
   const [devIgUsername, setDevIgUsername] = useState("");
   const [devIgUserId, setDevIgUserId] = useState("");
   const [isConnecting, setIsConnecting] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [isDisconnecting, setIsDisconnecting] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(
+    searchParams.get("error")
+  );
+  const [successMessage, setSuccessMessage] = useState<string | null>(
+    searchParams.get("connected") === "oauth"
+      ? "Instagram account connected via Official Meta OAuth and token encrypted with AES-256-GCM!"
+      : null
+  );
 
   const reloadAccount = async () => {
     try {
       const res = await fetch("/api/meta/account");
       const data = await res.json();
+      if (data.capabilities) {
+        setCapabilities(data.capabilities);
+      }
       if (data.connected && data.account) {
         setAccount(data.account);
       } else {
@@ -61,6 +100,9 @@ export default function ConnectPage() {
         const res = await fetch("/api/meta/account");
         const data = await res.json();
         if (!ignore) {
+          if (data.capabilities) {
+            setCapabilities(data.capabilities);
+          }
           if (data.connected && data.account) {
             setAccount(data.account);
           } else {
@@ -95,7 +137,6 @@ export default function ConnectPage() {
           accessToken: devToken.trim(),
           igUsername: devIgUsername.trim(),
           igUserId: devIgUserId.trim(),
-          environment: "development",
           isDeveloperToken: true,
         }),
       });
@@ -105,9 +146,19 @@ export default function ConnectPage() {
         throw new Error(data.error || "Failed to connect token");
       }
 
-      setSuccessMessage("Instagram account connected and token encrypted with AES-256-GCM!");
+      const subNote = data.webhookSubscription?.subscribed
+        ? " Webhook subscription (comments, messages) activated."
+        : data.webhookSubscription?.details
+        ? ` Note: ${data.webhookSubscription.details}`
+        : "";
+
+      setSuccessMessage(
+        `Instagram account @${data.account.igUsername} verified and encrypted with AES-256-GCM.${subNote}`
+      );
       setIsModalOpen(false);
       setDevToken("");
+      setDevIgUsername("");
+      setDevIgUserId("");
       reloadAccount();
     } catch (err) {
       setErrorMessage((err as Error).message);
@@ -116,22 +167,69 @@ export default function ConnectPage() {
     }
   };
 
+  const handleVerifyAndRefresh = async () => {
+    if (!account) return;
+    setIsRefreshing(true);
+    setErrorMessage(null);
+    setSuccessMessage(null);
+    try {
+      const res = await fetch("/api/meta/refresh", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ accountId: account.id, refreshToken: true }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Verification failed");
+      }
+      if (data.account) {
+        setAccount(data.account);
+      }
+      const notes = [
+        "Permissions verified with Meta.",
+        data.tokenRefreshed ? "Long-lived token refreshed." : data.refreshNote,
+        data.webhookSubscription?.subscribed
+          ? "Webhook subscription active."
+          : data.webhookSubscription?.details,
+      ]
+        .filter(Boolean)
+        .join(" ");
+      setSuccessMessage(notes);
+    } catch (err) {
+      setErrorMessage((err as Error).message);
+      reloadAccount();
+    } finally {
+      setIsRefreshing(false);
+    }
+  };
+
   const handleDisconnect = async () => {
-    if (!confirm("Are you sure you want to disconnect this Instagram account? Active workflows will pause.")) {
+    if (!confirm("Are you sure you want to disconnect this Instagram account? Stored tokens will be permanently deleted.")) {
       return;
     }
 
     setIsDisconnecting(true);
+    setErrorMessage(null);
+    setSuccessMessage(null);
     try {
       await fetch("/api/meta/disconnect", { method: "POST" });
       setAccount(null);
-      setSuccessMessage("Account disconnected successfully.");
+      setSuccessMessage("Account disconnected and stored token permanently deleted.");
     } catch (err) {
       setErrorMessage((err as Error).message);
     } finally {
       setIsDisconnecting(false);
     }
   };
+
+  const allDisplayedScopes = account
+    ? Array.from(
+        new Set([
+          ...(account.scopes || []),
+          ...(account.missingPermissions || []),
+        ])
+      )
+    : [];
 
   return (
     <div className="space-y-8 max-w-4xl">
@@ -140,11 +238,23 @@ export default function ConnectPage() {
           Meta Instagram Connection
         </h1>
         <p className="text-sm text-[#A3A3A3] mt-1">
-          Connect your Instagram Professional (Business or Creator) account via official Meta Graph API v21.0.
+          Connect your Instagram Professional (Business or Creator) account via official Meta Graph API{" "}
+          {capabilities?.apiVersion || "v21.0"}.
         </p>
       </div>
 
-      <Button onClick={() => setIsModalOpen(true)} leftIcon={<Key className="w-4 h-4" />}>Connect Instagram Test Account</Button>
+      <div className="flex flex-wrap items-center gap-3">
+        <Button onClick={() => setIsModalOpen(true)} leftIcon={<Key className="w-4 h-4" />}>
+          {account ? "Update / Connect Another Account" : "Connect Instagram Test Account"}
+        </Button>
+        {capabilities?.oauthConfigured && (
+          <a href="/api/meta/oauth">
+            <Button variant="secondary" leftIcon={<InstagramIcon className="w-4 h-4" />}>
+              Connect via Official Meta OAuth
+            </Button>
+          </a>
+        )}
+      </div>
 
       {successMessage && (
         <div className="p-4 rounded-xl bg-[#064E3B]/30 border border-[#065F46] text-[#34D399] text-xs flex items-center gap-2">
@@ -169,17 +279,43 @@ export default function ConnectPage() {
                 <InstagramIcon className="w-5 h-5" />
               </div>
               <div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <h2 className="text-base font-semibold text-[#F5F5F5]">
                     @{account.igUsername}
                   </h2>
-                  <Badge variant="success">Connected</Badge>
+                  <Badge
+                    variant={
+                      account.healthStatus === "HEALTHY"
+                        ? "success"
+                        : account.healthStatus === "WARNING"
+                        ? "warning"
+                        : "danger"
+                    }
+                  >
+                    {account.healthStatus}
+                  </Badge>
                   {account.isDeveloperToken && (
                     <Badge variant="mock">DEVELOPMENT TOKEN</Badge>
                   )}
+                  {account.provider && (
+                    <Badge variant="neutral">
+                      {account.provider === "facebook" ? "Facebook Graph" : "Instagram Login"}
+                    </Badge>
+                  )}
                 </div>
                 <div className="text-xs text-[#737373] mt-0.5">
-                  IG ID: <span className="font-mono text-[#A3A3A3]">{account.igUserId}</span> • Graph API v21.0
+                  IG Professional ID:{" "}
+                  <span className="font-mono text-[#A3A3A3]">{account.igUserId}</span>{" "}
+                  • Graph API {capabilities?.apiVersion || "v21.0"}
+                  {account.tokenExpiresAt && (
+                    <>
+                      {" "}
+                      • Expires:{" "}
+                      <span className="font-mono text-[#A3A3A3]">
+                        {new Date(account.tokenExpiresAt).toLocaleDateString()}
+                      </span>
+                    </>
+                  )}
                 </div>
               </div>
             </div>
@@ -188,10 +324,11 @@ export default function ConnectPage() {
               <Button
                 variant="outline"
                 size="sm"
-                onClick={reloadAccount}
+                isLoading={isRefreshing}
+                onClick={handleVerifyAndRefresh}
                 leftIcon={<RefreshCw className="w-3.5 h-3.5" />}
               >
-                Refresh
+                Verify &amp; Refresh
               </Button>
               <Button
                 variant="danger"
@@ -205,44 +342,57 @@ export default function ConnectPage() {
             </div>
           </CardHeader>
           <CardContent className="space-y-6">
+            {account.missingPermissions && account.missingPermissions.length > 0 && (
+              <div className="p-3.5 rounded-lg bg-[#3B1818]/40 border border-[#7F1D1D] text-xs text-[#FCA5A5] flex items-start gap-2">
+                <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-[#EF4444]" />
+                <div>
+                  <div className="font-semibold text-[#F87171]">
+                    Missing Required Permissions
+                  </div>
+                  <p className="mt-0.5">
+                    This connected account is missing: {account.missingPermissions.join(", ")}. Regenerate your token with these permissions enabled before dispatching live messages.
+                  </p>
+                </div>
+              </div>
+            )}
+
             <div>
               <h3 className="text-xs font-semibold text-[#A3A3A3] uppercase tracking-wider font-mono mb-3">
-                Granted Meta Permissions (Scopes)
+                Verified Meta Permissions (Scopes)
               </h3>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                {[
-                  {
-                    scope: "instagram_manage_comments",
-                    desc: "Read comments and subscribe to comment webhook events",
-                  },
-                  {
-                    scope: "instagram_manage_messages",
-                    desc: "Send permitted private replies to comments within 7 days",
-                  },
-                  {
-                    scope: "instagram_basic",
-                    desc: "Read basic Instagram profile information and ID",
-                  },
-                  {
-                    scope: "pages_show_list",
-                    desc: "Show connected Facebook Pages linked to Instagram",
-                  },
-                ].map((s) => (
-                  <div
-                    key={s.scope}
-                    className="p-3 rounded-lg bg-[#141414] border border-[#222222] flex items-start gap-2.5"
-                  >
-                    <CheckCircle2 className="w-4 h-4 text-[#34D399] shrink-0 mt-0.5" />
-                    <div>
-                      <div className="text-xs font-mono font-medium text-[#F5F5F5]">
-                        {s.scope}
-                      </div>
-                      <div className="text-[11px] text-[#737373] mt-0.5">
-                        {s.desc}
+                {allDisplayedScopes.map((scopeName) => {
+                  const isMissing = account.missingPermissions?.includes(scopeName);
+                  return (
+                    <div
+                      key={scopeName}
+                      className={`p-3 rounded-lg border flex items-start gap-2.5 ${
+                        isMissing
+                          ? "bg-[#241414] border-[#4B1E1E]"
+                          : "bg-[#141414] border-[#222222]"
+                      }`}
+                    >
+                      {isMissing ? (
+                        <AlertTriangle className="w-4 h-4 text-[#EF4444] shrink-0 mt-0.5" />
+                      ) : (
+                        <CheckCircle2 className="w-4 h-4 text-[#34D399] shrink-0 mt-0.5" />
+                      )}
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-mono font-medium text-[#F5F5F5]">
+                            {scopeName}
+                          </span>
+                          <Badge variant={isMissing ? "danger" : "success"} size="sm">
+                            {isMissing ? "Missing" : "Verified"}
+                          </Badge>
+                        </div>
+                        <div className="text-[11px] text-[#737373] mt-0.5">
+                          {SCOPE_DESCRIPTIONS[scopeName] || "Granted Meta API scope"}
+                        </div>
                       </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
 
@@ -271,26 +421,34 @@ export default function ConnectPage() {
                   Option A: Official Meta OAuth
                 </h3>
                 <p className="text-xs text-[#A3A3A3] mt-1.5 leading-relaxed">
-                  Generate a test token from API setup with Instagram login in your Meta app.
+                  Authorize your Instagram Professional account directly via Meta OAuth and exchange for a 60-day long-lived token.
                 </p>
               </div>
               <ul className="text-xs text-[#737373] space-y-1.5 list-disc list-inside">
                 <li>Requires Instagram Business or Creator account</li>
-                <li>Use API setup with Instagram login</li>
-                <li>App Review approval needed for production users</li>
+                <li>Uses {capabilities?.loginProvider === "facebook" ? "Facebook Login" : "Instagram Login"} OAuth flow</li>
+                <li>Automatically subscribes comment &amp; message webhooks</li>
               </ul>
             </CardContent>
-            <div className="p-6 pt-0">
-              <a
-                href="https://developers.facebook.com/apps/"
-                target="_blank"
-                rel="noreferrer"
-                className="w-full block"
-              >
-                <Button variant="secondary" className="w-full" leftIcon={<ExternalLink className="w-4 h-4" />}>
-                  Open Meta App Setup
-                </Button>
-              </a>
+            <div className="p-6 pt-0 space-y-2">
+              {capabilities?.oauthConfigured ? (
+                <a href="/api/meta/oauth" className="w-full block">
+                  <Button variant="primary" className="w-full" leftIcon={<InstagramIcon className="w-4 h-4" />}>
+                    Connect with Meta OAuth
+                  </Button>
+                </a>
+              ) : (
+                <a
+                  href="https://developers.facebook.com/apps/"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="w-full block"
+                >
+                  <Button variant="secondary" className="w-full" leftIcon={<ExternalLink className="w-4 h-4" />}>
+                    Open Meta App Setup
+                  </Button>
+                </a>
+              )}
             </div>
           </Card>
 
@@ -308,11 +466,11 @@ export default function ConnectPage() {
                   <Badge variant="mock">RECOMMENDED FOR TESTING</Badge>
                 </div>
                 <p className="text-xs text-[#A3A3A3] mt-1.5 leading-relaxed">
-                  Connect using a Instagram API setup Page/User token to test workflows instantly in a sandbox environment before full App Review.
+                  Connect using a generated Instagram API Setup token (<code>IGAA...</code>) or Facebook Page token (<code>EAA...</code>) with live permission verification.
                 </p>
               </div>
               <ul className="text-xs text-[#737373] space-y-1.5 list-disc list-inside">
-                <li>Instant connection with developer test tokens</li>
+                <li>Validates account ownership &amp; required permissions</li>
                 <li>AES-256-GCM token encryption on submission</li>
                 <li>Never stored in localStorage or exposed to client</li>
               </ul>
@@ -336,30 +494,32 @@ export default function ConnectPage() {
         isOpen={isModalOpen}
         onClose={() => setIsModalOpen(false)}
         title="Connect Developer Token"
-        description="Submit your Instagram API setup token for authorized testing. It is encrypted immediately using AES-256-GCM."
+        description="Submit your Instagram API setup token for authorized testing. Permissions and account ownership are verified with Meta before AES-256-GCM encryption."
       >
         <form onSubmit={handleConnectDeveloperToken} className="space-y-4">
           <div>
             <label className="block text-xs font-medium text-[#D4D4D4] mb-1.5">
-              Instagram Login Access Token
+              Instagram Login or Page Access Token
             </label>
             <input
               type="password"
               value={devToken}
               onChange={(e) => setDevToken(e.target.value)}
-              placeholder="Paste the token generated by Meta"
+              placeholder="Paste the token generated by Meta (IGAA... or EAA...)"
               required
               className="w-full px-3 py-2 rounded-lg bg-[#0A0A0A] border border-[#2B2B2B] text-xs font-mono text-[#F5F5F5] focus:outline-none focus:border-[#F5F5F5]"
             />
             <p className="text-[11px] text-[#737373] mt-1">
-              Obtained from Instagram API setup with instagram_business_manage_comments and instagram_business_manage_messages.
+              Requires <code className="font-mono">instagram_business_basic</code>,{" "}
+              <code className="font-mono">instagram_business_manage_comments</code>, and{" "}
+              <code className="font-mono">instagram_business_manage_messages</code> (or legacy Facebook equivalents).
             </p>
           </div>
 
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-medium text-[#D4D4D4] mb-1.5">
-                Instagram Handle
+                Instagram Handle (Optional Check)
               </label>
               <input
                 type="text"
@@ -371,13 +531,13 @@ export default function ConnectPage() {
             </div>
             <div>
               <label className="block text-xs font-medium text-[#D4D4D4] mb-1.5">
-                Instagram Account ID
+                IG Professional ID (Optional Check)
               </label>
               <input
                 type="text"
                 value={devIgUserId}
                 onChange={(e) => setDevIgUserId(e.target.value)}
-                placeholder="178414000..."
+                placeholder="178414..."
                 className="w-full px-3 py-2 rounded-lg bg-[#0A0A0A] border border-[#2B2B2B] text-xs font-mono text-[#F5F5F5] focus:outline-none focus:border-[#F5F5F5]"
               />
             </div>
@@ -408,11 +568,19 @@ export default function ConnectPage() {
               size="sm"
               isLoading={isConnecting}
             >
-              Encrypt & Save Account
+              Verify, Encrypt &amp; Save
             </Button>
           </div>
         </form>
       </Modal>
     </div>
+  );
+}
+
+export default function ConnectPage() {
+  return (
+    <Suspense fallback={<div className="p-8 text-xs text-[#737373]">Loading connection status...</div>}>
+      <ConnectContent />
+    </Suspense>
   );
 }
