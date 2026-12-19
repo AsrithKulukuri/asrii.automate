@@ -1,10 +1,10 @@
 import { prisma } from "@/lib/db";
 import {
   FacebookPageDiscoveryError,
-  discoverFacebookPages,
   getFacebookPageWebhookSubscriptions,
   subscribeFacebookPageWebhooks,
   unsubscribeFacebookPageWebhooks,
+  verifyFacebookPageAccessToken,
 } from "./api";
 import { isValidFacebookPageId } from "./config";
 import { evaluateFacebookScopes } from "./permissions";
@@ -106,48 +106,24 @@ export async function connectFacebookPageWithToken(params: {
   if (params.preDiscoveredPage) {
     selectedPage = params.preDiscoveredPage;
   } else {
-    let discovery;
+    // Direct Page Access Token path: validate strictly via GET /me?fields=id,name (never calls /me/accounts)
     try {
-      discovery = await discoverFacebookPages(cleanToken, {
-        requestedPageId: params.requestedPageId,
+      const verified = await verifyFacebookPageAccessToken(cleanToken, {
+        expectedPageId: params.requestedPageId,
+        expectedPageName: params.requestedPageName,
       });
+      selectedPage = verified.page;
+      if (verified.expiresAt && !tokenExpiresAt) {
+        tokenExpiresAt = verified.expiresAt;
+      }
     } catch (err) {
       if (err instanceof FacebookPageDiscoveryError) {
         throw new FacebookConnectionError(err.message, err.statusCode, err.details);
       }
       throw new FacebookConnectionError(
-        err instanceof Error ? err.message : "Could not verify Facebook Page access token.",
+        err instanceof Error ? err.message : "Could not verify Facebook Page Access Token.",
         400
       );
-    }
-
-    if (discovery.expiresAt && !tokenExpiresAt) {
-      tokenExpiresAt = discovery.expiresAt;
-    }
-
-    const reqId = params.requestedPageId?.trim();
-    const reqName = params.requestedPageName?.trim().toLowerCase();
-
-    if (reqId) {
-      const exact = discovery.pages.find((p) => p.id === reqId);
-      if (!exact) {
-        throw new FacebookConnectionError(
-          `Page ID mismatch: token returned ${discovery.pages.map((p) => `${p.name} (${p.id})`).join(", ")}, not Page ID ${reqId}.`,
-          400
-        );
-      }
-      selectedPage = exact;
-    } else if (reqName) {
-      const byName = discovery.pages.find((p) => p.name.toLowerCase() === reqName);
-      if (!byName) {
-        throw new FacebookConnectionError(
-          `Page name mismatch: token did not grant access to "${params.requestedPageName}".`,
-          400
-        );
-      }
-      selectedPage = byName;
-    } else {
-      selectedPage = discovery.pages[0];
     }
   }
 
@@ -177,7 +153,9 @@ export async function connectFacebookPageWithToken(params: {
   }
 
   const effectivePageToken = (selectedPage.accessToken || cleanToken).trim();
-  const { permCheck } = await inspectAndVerifyFacebookToken(effectivePageToken, selectedPage.id);
+  const { permCheck } = await inspectAndVerifyFacebookToken(effectivePageToken, selectedPage.id, {
+    tokenType: "PAGE",
+  });
 
   if (!permCheck.valid) {
     throw new FacebookConnectionError(
@@ -311,7 +289,9 @@ export async function refreshAndVerifyFacebookPage(params: {
   }
 
   const decrypted = decryptFacebookPageToken(page);
-  const { permCheck, refreshNote } = await inspectAndVerifyFacebookToken(decrypted, page.pageId);
+  const { permCheck, refreshNote } = await inspectAndVerifyFacebookToken(decrypted, page.pageId, {
+    tokenType: "PAGE",
+  });
 
   if (!permCheck.valid && (permCheck.error?.includes("expired") || permCheck.error?.includes("revoked"))) {
     const newStatus = permCheck.error.includes("expired") ? "EXPIRED" : "REVOKED";

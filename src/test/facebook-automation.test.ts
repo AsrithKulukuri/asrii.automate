@@ -271,7 +271,11 @@ import { getCurrentUser } from "../lib/auth";
 import { executeWorkflow } from "../lib/engine/executor";
 import { executeFacebookWorkflow } from "../lib/engine/facebook-executor";
 import { connectFacebookPageWithToken } from "../lib/meta/facebook/account-service";
-import { discoverFacebookPages, validateFacebookPagePermissions } from "../lib/meta/facebook/api";
+import {
+  discoverFacebookPagesFromUserToken,
+  validateFacebookPagePermissions,
+  verifyFacebookPageAccessToken,
+} from "../lib/meta/facebook/api";
 
 const FB_VERIFY_TOKEN = "fb_verify_secret_token_999";
 const IG_VERIFY_TOKEN = "ig_verify_secret_token_111";
@@ -942,49 +946,36 @@ describe("Facebook Messenger & Page Automation Pipeline", () => {
 
     vi.stubGlobal(
       "fetch",
-      vi
-        .fn()
-        // debug_token -> valid PAGE token
-        .mockResolvedValueOnce(
-          new Response(
+      vi.fn().mockImplementation(async (url: string) => {
+        if (url.includes("/debug_token")) {
+          return new Response(
             JSON.stringify({
               data: {
                 is_valid: true,
                 type: "PAGE",
-                scopes: ["pages_messaging", "pages_manage_metadata", "pages_show_list", "pages_read_engagement"],
+                scopes: [
+                  "pages_messaging",
+                  "pages_manage_metadata",
+                  "pages_show_list",
+                  "pages_read_engagement",
+                ],
                 expires_at: 0,
               },
             }),
             { status: 200 }
-          )
-        )
-        // /me -> roadfacing.com Page info
-        .mockResolvedValueOnce(
-          new Response(
-            JSON.stringify({
-              id: PAGE_ID,
-              name: "roadfacing.com",
-              category: "Website",
-            }),
-            { status: 200 }
-          )
-        )
-        // debug_token in permission validator
-        .mockResolvedValueOnce(
-          new Response(
-            JSON.stringify({
-              data: {
-                is_valid: true,
-                type: "PAGE",
-                scopes: ["pages_messaging", "pages_manage_metadata", "pages_show_list", "pages_read_engagement"],
-                expires_at: 0,
-              },
-            }),
-            { status: 200 }
-          )
-        )
-        // subscribed_apps POST
-        .mockResolvedValueOnce(new Response(JSON.stringify({ success: true }), { status: 200 }))
+          );
+        }
+        if (url.includes("/me?fields=id,name")) {
+          return new Response(JSON.stringify({ id: PAGE_ID, name: "roadfacing.com" }), { status: 200 });
+        }
+        if (url.includes(`/${PAGE_ID}?fields=category`)) {
+          return new Response(JSON.stringify({ category: "Website" }), { status: 200 });
+        }
+        if (url.includes(`/${PAGE_ID}/subscribed_apps`)) {
+          return new Response(JSON.stringify({ success: true }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      })
     );
 
     const connected = await connectFacebookPageWithToken({
@@ -1002,43 +993,36 @@ describe("Facebook Messenger & Page Automation Pipeline", () => {
     expect(memStore.facebookPages[0].encryptedAccessToken).not.toContain(RAW_PAGE_TOKEN);
   });
 
-  // Regression tests for (#100) Tried accessing nonexistent field (accounts) & OAuth/connect URLs & scopes
-  it("handles Page tokens cleanly without failing (#100) on /me/accounts even when debug_token is unavailable", async () => {
+  // Regression tests confirming direct Page Access Token validation never calls /me/accounts
+  it("validates Page Access Tokens directly via graph.facebook.com/v26.0/me?fields=id,name and NEVER calls /me/accounts", async () => {
     memStore.facebookPages = [];
-    const fetchMock = vi.fn().mockImplementation(async (url: string) => {
-      expect(url).toContain("https://graph.facebook.com");
+    vi.stubEnv("FACEBOOK_GRAPH_API_VERSION", "v26.0");
+
+    const fetchMock = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+      expect(url).toContain("https://graph.facebook.com/v26.0/");
       expect(url).not.toContain("graph.instagram.com");
+      expect(url).not.toContain("/me/accounts");
+      expect(url).not.toContain("/me/permissions");
 
       if (url.includes("/debug_token")) {
+        // Even when debug_token fails (e.g. app mismatch), direct /me?fields=id,name must still succeed cleanly
         return new Response(
           JSON.stringify({
-            error: {
-              message: "Invalid appsecret_proof or app mismatch",
-              type: "OAuthException",
-              code: 100,
-            },
+            error: { message: "App mismatch", type: "OAuthException", code: 100 },
           }),
           { status: 400 }
         );
       }
-      if (url.includes("/me?metadata=1")) {
-        return new Response(
-          JSON.stringify({
-            id: PAGE_ID,
-            name: "roadfacing.com",
-            category: "Website",
-            metadata: { type: "page" },
-          }),
-          { status: 200 }
+      if (url === "https://graph.facebook.com/v26.0/me?fields=id,name") {
+        expect((init?.headers as Record<string, string>)?.Authorization).toBe(
+          `Bearer ${RAW_PAGE_TOKEN}`
         );
+        return new Response(JSON.stringify({ id: PAGE_ID, name: "roadfacing.com" }), { status: 200 });
       }
-      if (url.includes("/me/accounts")) {
-        throw new Error("Should never call /me/accounts once metadata.type=page is detected!");
+      if (url.includes(`/${PAGE_ID}?fields=category`)) {
+        return new Response(JSON.stringify({ category: "Website" }), { status: 200 });
       }
-      if (url.includes("/me/permissions")) {
-        return new Response(JSON.stringify({ error: { code: 100 } }), { status: 400 });
-      }
-      if (url.includes(`/${PAGE_ID}?fields=`)) {
+      if (url.includes(`/${PAGE_ID}?fields=id,name`)) {
         return new Response(JSON.stringify({ id: PAGE_ID, name: "roadfacing.com" }), { status: 200 });
       }
       if (url.includes(`/${PAGE_ID}/conversations`)) {
@@ -1080,9 +1064,30 @@ describe("Facebook Messenger & Page Automation Pipeline", () => {
     expect(json.page.pageId).toBe(PAGE_ID);
     expect(json.page.pageName).toBe("roadfacing.com");
     expect(JSON.stringify(json)).not.toContain(RAW_PAGE_TOKEN);
+
+    const calledUrls = fetchMock.mock.calls.map((c) => String(c[0]));
+    expect(calledUrls).toContain("https://graph.facebook.com/v26.0/me?fields=id,name");
+    expect(calledUrls.some((u) => u.includes("/me/accounts"))).toBe(false);
+    expect(calledUrls.some((u) => u.includes("/me/permissions"))).toBe(false);
+
+    // Rejects a User Access Token when submitted in direct Page Token mode
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            data: { is_valid: true, type: "USER", scopes: ["pages_show_list"] },
+          }),
+          { status: 200 }
+        )
+      )
+    );
+    await expect(
+      verifyFacebookPageAccessToken("EAAB_USER_TOKEN_WRONG_TYPE")
+    ).rejects.toThrow(/User Access Token instead of a Page Access Token/i);
   });
 
-  it("calls graph.facebook.com/me/accounts for User Access Tokens, rejects IG nodes clearly, and OAuth requests all 4 required scopes", async () => {
+  it("calls graph.facebook.com/me/accounts for explicit User Access Tokens (OAuth/multi-page) and requests all 4 required scopes", async () => {
     const consoleInfoSpy = vi.spyOn(console, "info").mockImplementation(() => {});
     const consoleWarnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
 
@@ -1101,7 +1106,7 @@ describe("Facebook Messenger & Page Automation Pipeline", () => {
       "https://asrii-automate.vercel.app/api/meta/facebook/callback"
     );
 
-    // 2. User Access Token calls graph.facebook.com/me/accounts and exchanges Page access_token
+    // 2. User Access Token calls graph.facebook.com/me/accounts and supports multi-page selection
     const userToken = "EAAB_USER_TOKEN_SECRET_XYZ123456";
     const pageTokenFromAccounts = "EAAB_DERIVED_PAGE_TOKEN_SECRET_789";
 
@@ -1137,6 +1142,12 @@ describe("Facebook Messenger & Page Automation Pipeline", () => {
                 category: "Website",
                 access_token: pageTokenFromAccounts,
               },
+              {
+                id: "998877665544332",
+                name: "Second Brand Page",
+                category: "Brand",
+                access_token: "EAAB_SECOND_PAGE_TOKEN",
+              },
             ],
           }),
           { status: 200 }
@@ -1146,8 +1157,9 @@ describe("Facebook Messenger & Page Automation Pipeline", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const discovered = await discoverFacebookPages(userToken);
+    const discovered = await discoverFacebookPagesFromUserToken(userToken);
     expect(discovered.tokenType).toBe("USER");
+    expect(discovered.pages).toHaveLength(2);
     expect(discovered.pages[0].id).toBe(PAGE_ID);
     expect(discovered.pages[0].accessToken).toBe(pageTokenFromAccounts);
 
@@ -1158,30 +1170,5 @@ describe("Facebook Messenger & Page Automation Pipeline", () => {
     ].join(" ");
     expect(allLogs).not.toContain(userToken);
     expect(allLogs).not.toContain(FB_APP_SECRET);
-
-    // 3. Rejects Instagram node (#100) cleanly with helpful message
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockImplementation(async (url: string) => {
-        if (url.includes("/debug_token")) {
-          return new Response(JSON.stringify({ error: { code: 100 } }), { status: 400 });
-        }
-        if (url.includes("/me?metadata=1")) {
-          return new Response(
-            JSON.stringify({
-              id: "17841405620255773",
-              name: "roadfacing",
-              metadata: { type: "ig_user" },
-            }),
-            { status: 200 }
-          );
-        }
-        return new Response(JSON.stringify({ error: { code: 100, message: "nonexisting field (accounts)" } }), { status: 400 });
-      })
-    );
-
-    await expect(discoverFacebookPages("EAAB_IG_NODE_TOKEN_XYZ")).rejects.toThrow(
-      /Instagram account node/i
-    );
   });
 });

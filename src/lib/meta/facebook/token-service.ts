@@ -50,12 +50,13 @@ export function getFacebookTokenStatus(tokenExpiresAt: Date | string | null | un
  */
 export async function inspectAndVerifyFacebookToken(
   decryptedToken: string,
-  pageId: string
+  pageId: string,
+  options: { tokenType?: "PAGE" | "USER" } = {}
 ): Promise<{
   permCheck: FacebookPermissionValidationResult;
   refreshNote: string;
 }> {
-  const permCheck = await validateFacebookPagePermissions(decryptedToken, pageId);
+  const permCheck = await validateFacebookPagePermissions(decryptedToken, pageId, options);
   const refreshNote =
     permCheck.tokenType === "PAGE" && !permCheck.expiresAt
       ? "Long-lived Facebook Page token verified active (no expiry). Reconnect via Facebook OAuth if password or Page admin role changes."

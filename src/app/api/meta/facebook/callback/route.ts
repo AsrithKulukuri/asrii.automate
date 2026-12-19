@@ -8,7 +8,7 @@ import {
   getFacebookAppSecret,
   getFacebookRedirectUri,
 } from "@/lib/meta/facebook/config";
-import { discoverFacebookPages } from "@/lib/meta/facebook/api";
+import { discoverFacebookPagesFromUserToken } from "@/lib/meta/facebook/api";
 import { connectFacebookPageWithToken } from "@/lib/meta/facebook/account-service";
 import { exchangeFacebookOAuthCode } from "@/lib/meta/facebook/oauth";
 
@@ -77,7 +77,7 @@ export async function GET(request: NextRequest) {
       redirectUri,
     });
 
-    const discovery = await discoverFacebookPages(exchanged.accessToken);
+    const discovery = await discoverFacebookPagesFromUserToken(exchanged.accessToken);
     console.info("[FB OAuth Callback] Pages discovered", {
       tokenType: discovery.tokenType,
       pageCount: discovery.pages.length,

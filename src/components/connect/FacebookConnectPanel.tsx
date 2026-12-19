@@ -92,6 +92,7 @@ export function FacebookConnectPanel() {
   const [conversations, setConversations] = useState<TrackedConversation[]>([]);
 
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [tokenKind, setTokenKind] = useState<"PAGE" | "USER">("PAGE");
   const [tokenInput, setTokenInput] = useState("");
   const [pageIdInput, setPageIdInput] = useState("");
   const [pageNameInput, setPageNameInput] = useState("");
@@ -178,6 +179,7 @@ export function FacebookConnectPanel() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           accessToken: tokenInput.trim(),
+          tokenKind,
           pageId: pageIdInput.trim() || undefined,
           pageName: pageNameInput.trim() || undefined,
           isDeveloperToken: true,
@@ -713,13 +715,49 @@ export function FacebookConnectPanel() {
         <form onSubmit={handleConnectToken} className="space-y-4">
           <div>
             <label className="block text-xs font-medium text-[#D4D4D4] mb-1.5">
-              Facebook Page or User Access Token *
+              Token Mode
+            </label>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setTokenKind("PAGE")}
+                className={`p-2 rounded-lg border text-left text-xs transition-colors cursor-pointer ${
+                  tokenKind === "PAGE"
+                    ? "bg-[#0F172A] border-[#3B82F6] text-[#F5F5F5]"
+                    : "bg-[#0A0A0A] border-[#2B2B2B] text-[#A3A3A3]"
+                }`}
+              >
+                <div className="font-semibold">Page Access Token</div>
+                <div className="text-[10px] text-[#737373]">Direct GET /me?fields=id,name</div>
+              </button>
+              <button
+                type="button"
+                onClick={() => setTokenKind("USER")}
+                className={`p-2 rounded-lg border text-left text-xs transition-colors cursor-pointer ${
+                  tokenKind === "USER"
+                    ? "bg-[#0F172A] border-[#3B82F6] text-[#F5F5F5]"
+                    : "bg-[#0A0A0A] border-[#2B2B2B] text-[#A3A3A3]"
+                }`}
+              >
+                <div className="font-semibold">User Access Token</div>
+                <div className="text-[10px] text-[#737373]">Discover Pages via /me/accounts</div>
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-[#D4D4D4] mb-1.5">
+              {tokenKind === "PAGE" ? "Facebook Page Access Token *" : "Facebook User Access Token *"}
             </label>
             <input
               type="password"
               value={tokenInput}
               onChange={(e) => setTokenInput(e.target.value)}
-              placeholder="Paste EAA... Page Access Token"
+              placeholder={
+                tokenKind === "PAGE"
+                  ? "Paste Page Access Token (EAA...) for 871646052938222"
+                  : "Paste User Access Token (EAA...) with pages_show_list"
+              }
               required
               className="w-full px-3 py-2 rounded-lg bg-[#0A0A0A] border border-[#2B2B2B] text-xs font-mono text-[#F5F5F5] focus:outline-none focus:border-[#F5F5F5]"
             />

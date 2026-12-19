@@ -2,7 +2,10 @@ import { NextRequest, NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { getCurrentUser, getOrCreateDemoSession } from "@/lib/auth";
 import { decryptToken, encryptToken } from "@/lib/crypto";
-import { discoverFacebookPages } from "@/lib/meta/facebook/api";
+import {
+  discoverFacebookPagesFromUserToken,
+  verifyFacebookPageAccessToken,
+} from "@/lib/meta/facebook/api";
 import {
   FacebookConnectionError,
   connectFacebookPageWithToken,
@@ -64,8 +67,10 @@ export async function POST(request: NextRequest) {
       return response;
     }
 
-    // Case 2: Token-based connect (Page Access Token or User Token + optional Page selection)
-    const { accessToken, pageId, pageName } = body;
+    // Case 2: Token-based connect
+    // Default (tokenKind !== "USER"): direct Page Access Token validation via GET /me?fields=id,name (never /me/accounts)
+    // Explicit tokenKind === "USER": User Access Token multi-Page discovery via /me/accounts
+    const { accessToken, pageId, pageName, tokenKind = "PAGE" } = body;
     if (!accessToken || typeof accessToken !== "string" || accessToken.trim() === "") {
       return NextResponse.json({ error: "Facebook access token is required" }, { status: 400 });
     }
@@ -73,68 +78,88 @@ export async function POST(request: NextRequest) {
     const reqId = typeof pageId === "string" && pageId.trim() ? pageId.trim() : undefined;
     const reqName = typeof pageName === "string" && pageName.trim() ? pageName.trim() : undefined;
 
-    const discovery = await discoverFacebookPages(accessToken.trim(), {
-      requestedPageId: reqId,
+    if (tokenKind === "USER") {
+      const discovery = await discoverFacebookPagesFromUserToken(accessToken.trim());
+
+      if (!reqId && !reqName && discovery.pages.length > 1) {
+        const encryptedPending = encryptToken(
+          JSON.stringify({ pages: discovery.pages, createdAt: Date.now() })
+        );
+        const res = NextResponse.json({
+          requiresPageSelection: true,
+          pages: discovery.pages.map((p) => ({
+            id: p.id,
+            name: p.name,
+            category: p.category,
+            pictureUrl: p.pictureUrl,
+          })),
+        });
+        res.cookies.set("asrii_fb_pending_pages", JSON.stringify(encryptedPending), {
+          path: "/",
+          httpOnly: true,
+          sameSite: "lax",
+          secure: process.env.NODE_ENV === "production",
+          maxAge: 60 * 10,
+        });
+        return res;
+      }
+
+      let matchedPage = discovery.pages[0];
+      if (reqId) {
+        const exact = discovery.pages.find((p) => p.id === reqId);
+        if (!exact) {
+          return NextResponse.json(
+            {
+              error: `Page ID mismatch: token returned ${discovery.pages
+                .map((p) => `${p.name} (${p.id})`)
+                .join(", ")}, not Page ID ${reqId}.`,
+            },
+            { status: 400 }
+          );
+        }
+        matchedPage = exact;
+      } else if (reqName) {
+        const byName = discovery.pages.find((p) => p.name.toLowerCase() === reqName.toLowerCase());
+        if (!byName) {
+          return NextResponse.json(
+            { error: `Page name mismatch: token did not grant access to "${reqName}".` },
+            { status: 400 }
+          );
+        }
+        matchedPage = byName;
+      }
+
+      const result = await connectFacebookPageWithToken({
+        workspaceId: user.workspaceId,
+        userId: user.id,
+        accessToken: matchedPage.accessToken || accessToken,
+        preDiscoveredPage: matchedPage,
+        requestedPageId: reqId,
+        requestedPageName: reqName,
+        expiresAt: discovery.expiresAt,
+        isDeveloperToken: body.isDeveloperToken !== false,
+      });
+
+      return NextResponse.json({
+        success: true,
+        ...result,
+      });
+    }
+
+    // Direct Page Access Token connection (never calls /me/accounts)
+    const verifiedPage = await verifyFacebookPageAccessToken(accessToken, {
+      expectedPageId: reqId,
+      expectedPageName: reqName,
     });
-
-    // If caller supplied a User Token granting access to multiple Pages without specifying one,
-    // allow safe interactive Page Selection without exposing Page tokens to the client.
-    if (!reqId && !reqName && discovery.pages.length > 1) {
-      const encryptedPending = encryptToken(
-        JSON.stringify({ pages: discovery.pages, createdAt: Date.now() })
-      );
-      const res = NextResponse.json({
-        requiresPageSelection: true,
-        pages: discovery.pages.map((p) => ({
-          id: p.id,
-          name: p.name,
-          category: p.category,
-          pictureUrl: p.pictureUrl,
-        })),
-      });
-      res.cookies.set("asrii_fb_pending_pages", JSON.stringify(encryptedPending), {
-        path: "/",
-        httpOnly: true,
-        sameSite: "lax",
-        secure: process.env.NODE_ENV === "production",
-        maxAge: 60 * 10,
-      });
-      return res;
-    }
-
-    let matchedPage = discovery.pages[0];
-    if (reqId) {
-      const exact = discovery.pages.find((p) => p.id === reqId);
-      if (!exact) {
-        return NextResponse.json(
-          {
-            error: `Page ID mismatch: token returned ${discovery.pages
-              .map((p) => `${p.name} (${p.id})`)
-              .join(", ")}, not Page ID ${reqId}.`,
-          },
-          { status: 400 }
-        );
-      }
-      matchedPage = exact;
-    } else if (reqName) {
-      const byName = discovery.pages.find((p) => p.name.toLowerCase() === reqName.toLowerCase());
-      if (!byName) {
-        return NextResponse.json(
-          { error: `Page name mismatch: token did not grant access to "${reqName}".` },
-          { status: 400 }
-        );
-      }
-      matchedPage = byName;
-    }
 
     const result = await connectFacebookPageWithToken({
       workspaceId: user.workspaceId,
       userId: user.id,
-      accessToken: matchedPage.accessToken || accessToken,
-      preDiscoveredPage: matchedPage,
+      accessToken: verifiedPage.page.accessToken || accessToken,
+      preDiscoveredPage: verifiedPage.page,
       requestedPageId: reqId,
       requestedPageName: reqName,
-      expiresAt: discovery.expiresAt,
+      expiresAt: verifiedPage.expiresAt,
       isDeveloperToken: body.isDeveloperToken !== false,
     });
 
