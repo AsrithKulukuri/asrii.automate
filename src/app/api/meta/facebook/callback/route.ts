@@ -65,6 +65,11 @@ export async function GET(request: NextRequest) {
     }
 
     const redirectUri = getFacebookRedirectUri(origin);
+    console.info("[FB OAuth Callback] Exchanging authorization code", {
+      redirectUri,
+      hasExplicitFacebookAppId: Boolean(process.env.FACEBOOK_APP_ID?.trim()),
+    });
+
     const exchanged = await exchangeFacebookOAuthCode({
       code,
       appId,
@@ -73,6 +78,10 @@ export async function GET(request: NextRequest) {
     });
 
     const discovery = await discoverFacebookPages(exchanged.accessToken);
+    console.info("[FB OAuth Callback] Pages discovered", {
+      tokenType: discovery.tokenType,
+      pageCount: discovery.pages.length,
+    });
     const user = (await getCurrentUser()) || (await getOrCreateDemoSession());
 
     if (discovery.pages.length === 1) {

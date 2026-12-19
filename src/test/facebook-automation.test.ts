@@ -256,13 +256,22 @@ vi.mock("../lib/db", () => ({
   },
 }));
 
+vi.mock("../lib/auth", () => ({
+  getCurrentUser: vi.fn(),
+  getOrCreateDemoSession: vi.fn(),
+  DEMO_WORKSPACE_ID: "ws_roadfacing",
+}));
+
 import { encryptToken } from "../lib/crypto";
 import { GET as fbWebhookGet, POST as fbWebhookPost } from "../app/api/webhooks/facebook/route";
 import { POST as igWebhookPost } from "../app/api/webhooks/instagram/route";
+import { POST as fbConnectPost } from "../app/api/meta/facebook/connect/route";
+import { GET as fbOauthGet } from "../app/api/meta/facebook/oauth/route";
+import { getCurrentUser } from "../lib/auth";
 import { executeWorkflow } from "../lib/engine/executor";
 import { executeFacebookWorkflow } from "../lib/engine/facebook-executor";
 import { connectFacebookPageWithToken } from "../lib/meta/facebook/account-service";
-import { validateFacebookPagePermissions } from "../lib/meta/facebook/api";
+import { discoverFacebookPages, validateFacebookPagePermissions } from "../lib/meta/facebook/api";
 
 const FB_VERIFY_TOKEN = "fb_verify_secret_token_999";
 const IG_VERIFY_TOKEN = "ig_verify_secret_token_111";
@@ -991,5 +1000,188 @@ describe("Facebook Messenger & Page Automation Pipeline", () => {
     expect(connected.page.pageName).toBe("roadfacing.com");
     expect(JSON.stringify(connected)).not.toContain(RAW_PAGE_TOKEN);
     expect(memStore.facebookPages[0].encryptedAccessToken).not.toContain(RAW_PAGE_TOKEN);
+  });
+
+  // Regression tests for (#100) Tried accessing nonexistent field (accounts) & OAuth/connect URLs & scopes
+  it("handles Page tokens cleanly without failing (#100) on /me/accounts even when debug_token is unavailable", async () => {
+    memStore.facebookPages = [];
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+      expect(url).toContain("https://graph.facebook.com");
+      expect(url).not.toContain("graph.instagram.com");
+
+      if (url.includes("/debug_token")) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              message: "Invalid appsecret_proof or app mismatch",
+              type: "OAuthException",
+              code: 100,
+            },
+          }),
+          { status: 400 }
+        );
+      }
+      if (url.includes("/me?metadata=1")) {
+        return new Response(
+          JSON.stringify({
+            id: PAGE_ID,
+            name: "roadfacing.com",
+            category: "Website",
+            metadata: { type: "page" },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("/me/accounts")) {
+        throw new Error("Should never call /me/accounts once metadata.type=page is detected!");
+      }
+      if (url.includes("/me/permissions")) {
+        return new Response(JSON.stringify({ error: { code: 100 } }), { status: 400 });
+      }
+      if (url.includes(`/${PAGE_ID}?fields=`)) {
+        return new Response(JSON.stringify({ id: PAGE_ID, name: "roadfacing.com" }), { status: 200 });
+      }
+      if (url.includes(`/${PAGE_ID}/conversations`)) {
+        return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      }
+      if (url.includes(`/${PAGE_ID}/subscribed_apps`)) {
+        return new Response(JSON.stringify({ success: true, data: [] }), { status: 200 });
+      }
+      if (url.includes(`/${PAGE_ID}/posts`)) {
+        return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    vi.mocked(getCurrentUser).mockResolvedValue({
+      id: "usr_1",
+      email: "dev@asrii.test",
+      name: "Dev",
+      workspaceId: "ws_roadfacing",
+      workspaceName: "Roadfacing",
+      role: "OWNER",
+      isDemo: false,
+    });
+
+    const req = new NextRequest("https://asrii-automate.vercel.app/api/meta/facebook/connect", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        accessToken: RAW_PAGE_TOKEN,
+        pageId: PAGE_ID,
+        pageName: "roadfacing.com",
+      }),
+    });
+    const res = await fbConnectPost(req);
+    expect(res.status).toBe(200);
+    const json = await res.json();
+    expect(json.success).toBe(true);
+    expect(json.page.pageId).toBe(PAGE_ID);
+    expect(json.page.pageName).toBe("roadfacing.com");
+    expect(JSON.stringify(json)).not.toContain(RAW_PAGE_TOKEN);
+  });
+
+  it("calls graph.facebook.com/me/accounts for User Access Tokens, rejects IG nodes clearly, and OAuth requests all 4 required scopes", async () => {
+    const consoleInfoSpy = vi.spyOn(console, "info").mockImplementation(() => {});
+    const consoleWarnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    // 1. OAuth authorization URL verification
+    const oauthReq = new NextRequest("https://asrii-automate.vercel.app/api/meta/facebook/oauth");
+    const oauthRes = await fbOauthGet(oauthReq);
+    expect(oauthRes.status).toBe(307);
+    const location = oauthRes.headers.get("location") || "";
+    const authUrl = new URL(location);
+    expect(authUrl.origin).toBe("https://www.facebook.com");
+    expect(authUrl.searchParams.get("scope")).toContain("pages_show_list");
+    expect(authUrl.searchParams.get("scope")).toContain("pages_messaging");
+    expect(authUrl.searchParams.get("scope")).toContain("pages_manage_metadata");
+    expect(authUrl.searchParams.get("scope")).toContain("pages_read_engagement");
+    expect(authUrl.searchParams.get("redirect_uri")).toBe(
+      "https://asrii-automate.vercel.app/api/meta/facebook/callback"
+    );
+
+    // 2. User Access Token calls graph.facebook.com/me/accounts and exchanges Page access_token
+    const userToken = "EAAB_USER_TOKEN_SECRET_XYZ123456";
+    const pageTokenFromAccounts = "EAAB_DERIVED_PAGE_TOKEN_SECRET_789";
+
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+      expect(url).toContain("https://graph.facebook.com");
+      expect(url).not.toContain("graph.instagram.com");
+
+      if (url.includes("/debug_token")) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              is_valid: true,
+              type: "USER",
+              scopes: [
+                "pages_show_list",
+                "pages_messaging",
+                "pages_manage_metadata",
+                "pages_read_engagement",
+              ],
+              expires_at: 0,
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("/me/accounts")) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: PAGE_ID,
+                name: "roadfacing.com",
+                category: "Website",
+                access_token: pageTokenFromAccounts,
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const discovered = await discoverFacebookPages(userToken);
+    expect(discovered.tokenType).toBe("USER");
+    expect(discovered.pages[0].id).toBe(PAGE_ID);
+    expect(discovered.pages[0].accessToken).toBe(pageTokenFromAccounts);
+
+    // Logs must never leak access tokens or secrets
+    const allLogs = [
+      ...consoleInfoSpy.mock.calls.flat().map((x) => JSON.stringify(x)),
+      ...consoleWarnSpy.mock.calls.flat().map((x) => JSON.stringify(x)),
+    ].join(" ");
+    expect(allLogs).not.toContain(userToken);
+    expect(allLogs).not.toContain(FB_APP_SECRET);
+
+    // 3. Rejects Instagram node (#100) cleanly with helpful message
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async (url: string) => {
+        if (url.includes("/debug_token")) {
+          return new Response(JSON.stringify({ error: { code: 100 } }), { status: 400 });
+        }
+        if (url.includes("/me?metadata=1")) {
+          return new Response(
+            JSON.stringify({
+              id: "17841405620255773",
+              name: "roadfacing",
+              metadata: { type: "ig_user" },
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ error: { code: 100, message: "nonexisting field (accounts)" } }), { status: 400 });
+      })
+    );
+
+    await expect(discoverFacebookPages("EAAB_IG_NODE_TOKEN_XYZ")).rejects.toThrow(
+      /Instagram account node/i
+    );
   });
 });

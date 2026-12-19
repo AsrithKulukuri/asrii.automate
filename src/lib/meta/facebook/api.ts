@@ -97,12 +97,100 @@ async function facebookGraphFetch<T>(
   }
 }
 
+function classifyTokenFormat(token: string): { tokenLength: number; tokenFormat: "EAA" | "IG" | "OTHER" } {
+  const t = token.trim();
+  return {
+    tokenLength: t.length,
+    tokenFormat: t.startsWith("EAA") ? "EAA" : t.startsWith("IG") ? "IG" : "OTHER",
+  };
+}
+
+async function fetchMeNodeMetadata(cleanToken: string): Promise<{
+  id?: string;
+  name?: string;
+  category?: string;
+  username?: string;
+  accountType?: string;
+  nodeType?: string;
+  pictureUrl?: string;
+}> {
+  // Query metadata.type so User, Page, Application, and IGUser nodes are distinguishable reliably
+  try {
+    const withMeta = await facebookGraphFetch<{
+      id?: string;
+      name?: string;
+      category?: string;
+      picture?: { data?: { url?: string } };
+      metadata?: { type?: string };
+    }>("/me?metadata=1&fields=id,name,category,picture{url}", {
+      headers: { Authorization: `Bearer ${cleanToken}` },
+    });
+    return {
+      id: withMeta?.id ? String(withMeta.id) : undefined,
+      name: withMeta?.name,
+      category: withMeta?.category,
+      pictureUrl: withMeta?.picture?.data?.url,
+      nodeType: withMeta?.metadata?.type?.toLowerCase(),
+    };
+  } catch (metaErr) {
+    const metaClassified = classifyMetaError(metaErr);
+    if (
+      metaClassified.category === "INVALID_TOKEN" ||
+      metaClassified.category === "EXPIRED_TOKEN"
+    ) {
+      throw metaErr;
+    }
+
+    // Retry minimal metadata=1 without optional category/picture fields (works on Messenger-only Page tokens)
+    try {
+      const minimalMeta = await facebookGraphFetch<{
+        id?: string;
+        name?: string;
+        metadata?: { type?: string };
+      }>("/me?metadata=1&fields=id,name", {
+        headers: { Authorization: `Bearer ${cleanToken}` },
+      });
+      return {
+        id: minimalMeta?.id ? String(minimalMeta.id) : undefined,
+        name: minimalMeta?.name,
+        nodeType: minimalMeta?.metadata?.type?.toLowerCase(),
+      };
+    } catch {
+      // Minimal fallback without metadata=1 (e.g. legacy mocks or restricted nodes)
+      try {
+        const minimal = await facebookGraphFetch<{
+          id?: string;
+          name?: string;
+          username?: string;
+          account_type?: string;
+          category?: string;
+          metadata?: { type?: string };
+        }>("/me?fields=id,name", {
+          headers: { Authorization: `Bearer ${cleanToken}` },
+        });
+        return {
+          id: minimal?.id ? String(minimal.id) : undefined,
+          name: minimal?.name,
+          username: minimal?.username,
+          accountType: minimal?.account_type,
+          category: minimal?.category,
+          nodeType: minimal?.metadata?.type?.toLowerCase(),
+        };
+      } catch {
+        return {};
+      }
+    }
+  }
+}
+
 /**
- * Discovers Facebook Pages accessible by a User Access Token (/me/accounts) or a direct Page Access Token (/me).
+ * Discovers Facebook Pages accessible by a User Access Token (graph.facebook.com/me/accounts)
+ * or a direct Page Access Token (/me).
  * Strictly distinguishes Facebook Page IDs from App IDs, Facebook User IDs, and Instagram Professional IDs.
  */
 export async function discoverFacebookPages(
-  accessToken: string
+  accessToken: string,
+  options: { requestedPageId?: string } = {}
 ): Promise<{ tokenType: "PAGE" | "USER" | "UNKNOWN"; pages: FacebookPageInfo[]; expiresAt: Date | null }> {
   const cleanToken = accessToken.trim();
   if (!cleanToken) {
@@ -114,10 +202,25 @@ export async function discoverFacebookPages(
     );
   }
 
+  const baseUrl = getFacebookGraphBaseUrl();
+  const apiVersion = getFacebookGraphApiVersion();
   const appId = getFacebookAppId();
   const appSecret = getFacebookAppSecret();
+  const hasExplicitFbApp = Boolean(process.env.FACEBOOK_APP_ID?.trim());
+
   let detectedType: "PAGE" | "USER" | "UNKNOWN" = "UNKNOWN";
   let expiresAt: Date | null = null;
+  let debugProfileId: string | undefined;
+  let granularTargetPageIds: string[] = [];
+
+  console.info("[FB Discovery] Starting Facebook Page discovery", {
+    graphBaseUrl: baseUrl,
+    apiVersion,
+    ...classifyTokenFormat(cleanToken),
+    hasAppCredentials: Boolean(appId && appSecret),
+    hasExplicitFacebookAppId: hasExplicitFbApp,
+    hasRequestedPageId: Boolean(options.requestedPageId?.trim()),
+  });
 
   if (appId && appSecret) {
     try {
@@ -135,22 +238,99 @@ export async function discoverFacebookPages(
         const rawType = String(debug.data.type || "").toUpperCase();
         if (rawType === "PAGE") detectedType = "PAGE";
         else if (rawType === "USER") detectedType = "USER";
+
+        const rawDebug = debug.data as unknown as {
+          profile_id?: string | number;
+          granular_scopes?: Array<{ scope?: string; target_ids?: Array<string | number> }>;
+        };
+        if (rawDebug.profile_id) {
+          debugProfileId = String(rawDebug.profile_id);
+        }
+        if (Array.isArray(rawDebug.granular_scopes)) {
+          const ids = new Set<string>();
+          for (const gs of rawDebug.granular_scopes) {
+            for (const tid of gs.target_ids || []) {
+              ids.add(String(tid));
+            }
+          }
+          granularTargetPageIds = Array.from(ids);
+        }
+
+        console.info("[FB Discovery] debug_token resolved", {
+          detectedType,
+          hasProfileId: Boolean(debugProfileId),
+          scopesCount: Array.isArray(debug.data.scopes) ? debug.data.scopes.length : 0,
+          granularTargetsCount: granularTargetPageIds.length,
+        });
       }
     } catch (err) {
       if (err instanceof FacebookPageDiscoveryError) throw err;
+      const classified = classifyMetaError(err);
+      console.warn("[FB Discovery] debug_token unavailable or app mismatch; continuing with /me probe", {
+        category: classified.category,
+        rawCode: classified.rawCode,
+        hasExplicitFacebookAppId: hasExplicitFbApp,
+      });
     }
   }
 
-  // Try Page /me first when token metadata explicitly reports PAGE
+  // If debug_token did not conclusively determine PAGE vs USER, probe /me?metadata=1
+  // BEFORE calling /me/accounts so direct Page tokens never trigger (#100) on accounts.
+  let meMeta: Awaited<ReturnType<typeof fetchMeNodeMetadata>> | null = null;
+  if (detectedType === "UNKNOWN") {
+    meMeta = await fetchMeNodeMetadata(cleanToken);
+    console.info("[FB Discovery] /me node inspection", {
+      nodeType: meMeta.nodeType || "unknown",
+      hasId: Boolean(meMeta.id),
+      hasCategory: meMeta.category !== undefined,
+    });
+
+    if (meMeta.nodeType === "ig_user" || meMeta.username || meMeta.accountType) {
+      throw new FacebookPageDiscoveryError(
+        "This token resolves to an Instagram account node, not a Facebook User or Page. Connect Instagram accounts under Integrations > Instagram Accounts."
+      );
+    }
+    if (meMeta.nodeType === "application" || (appId && meMeta.id === appId)) {
+      throw new FacebookPageDiscoveryError(
+        `Identifier conflict: ${meMeta.id || appId} is a Meta Application node, not a Facebook Page or User.`
+      );
+    }
+    if (meMeta.nodeType === "page" || meMeta.category !== undefined) {
+      detectedType = "PAGE";
+    } else if (meMeta.nodeType === "user") {
+      detectedType = "USER";
+    }
+  }
+
+  // Direct Page Access Token flow (skip /me/accounts completely)
   if (detectedType === "PAGE") {
-    const mePage = await facebookGraphFetch<{
+    let mePage: {
       id: string;
       name: string;
       category?: string;
       picture?: { data?: { url?: string } };
-    }>("/me?fields=id,name,category,picture{url}", {
-      headers: { Authorization: `Bearer ${cleanToken}` },
-    });
+    } | null = null;
+
+    if (meMeta?.id && meMeta?.name) {
+      mePage = {
+        id: meMeta.id,
+        name: meMeta.name,
+        category: meMeta.category,
+        picture: meMeta.pictureUrl ? { data: { url: meMeta.pictureUrl } } : undefined,
+      };
+    } else {
+      try {
+        mePage = await facebookGraphFetch(
+          "/me?fields=id,name,category,picture{url}",
+          { headers: { Authorization: `Bearer ${cleanToken}` } }
+        );
+      } catch {
+        mePage = await facebookGraphFetch(
+          "/me?fields=id,name",
+          { headers: { Authorization: `Bearer ${cleanToken}` } }
+        );
+      }
+    }
 
     if (!mePage?.id || !mePage?.name) {
       throw new FacebookPageDiscoveryError("Token did not resolve to a valid Facebook Page.");
@@ -176,9 +356,9 @@ export async function discoverFacebookPages(
     };
   }
 
-  // Try /me/accounts (Facebook User token with pages_show_list)
+  // Facebook User Access Token flow: query /me/accounts on graph.facebook.com
   try {
-    const accountsRes = await facebookGraphFetch<{
+    let accountsRes: {
       data?: Array<{
         id: string;
         name: string;
@@ -187,9 +367,32 @@ export async function discoverFacebookPages(
         picture?: { data?: { url?: string } };
         tasks?: string[];
       }>;
-    }>("/me/accounts?fields=id,name,category,access_token,picture{url},tasks&limit=50", {
-      headers: { Authorization: `Bearer ${cleanToken}` },
-    });
+    };
+
+    try {
+      accountsRes = await facebookGraphFetch(
+        "/me/accounts?fields=id,name,category,access_token,picture{url},tasks&limit=50",
+        { headers: { Authorization: `Bearer ${cleanToken}` } }
+      );
+    } catch (richFieldsErr) {
+      const richMsg =
+        typeof richFieldsErr === "object" &&
+        richFieldsErr !== null &&
+        "error" in richFieldsErr &&
+        (richFieldsErr as { error?: { message?: string } }).error?.message
+          ? String((richFieldsErr as { error?: { message?: string } }).error?.message)
+          : "";
+      // Only retry minimal /me/accounts if an optional nested field (e.g. tasks/picture) failed,
+      // not when the `accounts` edge itself does not exist on the node.
+      if (richMsg && !/\(accounts\)/i.test(richMsg) && /nonexisting field|nonexistent field/i.test(richMsg)) {
+        accountsRes = await facebookGraphFetch(
+          "/me/accounts?fields=id,name,access_token&limit=50",
+          { headers: { Authorization: `Bearer ${cleanToken}` } }
+        );
+      } else {
+        throw richFieldsErr;
+      }
+    }
 
     const pages: FacebookPageInfo[] = (accountsRes?.data || [])
       .filter((p) => Boolean(p?.id && p?.name))
@@ -203,6 +406,7 @@ export async function discoverFacebookPages(
       }));
 
     if (pages.length > 0) {
+      console.info("[FB Discovery] /me/accounts returned Pages", { pageCount: pages.length });
       return {
         tokenType: "USER",
         expiresAt,
@@ -210,30 +414,93 @@ export async function discoverFacebookPages(
       };
     }
 
+    // Empty /me/accounts list: attempt direct Page lookup if requestedPageId or granular target ID is known
+    const directCandidateId = options.requestedPageId?.trim() || granularTargetPageIds[0];
+    if (directCandidateId && !(appId && directCandidateId === appId)) {
+      try {
+        const directPage = await facebookGraphFetch<{
+          id?: string;
+          name?: string;
+          access_token?: string;
+          category?: string;
+          picture?: { data?: { url?: string } };
+        }>(`/${encodeURIComponent(directCandidateId)}?fields=id,name,access_token,category,picture{url}`, {
+          headers: { Authorization: `Bearer ${cleanToken}` },
+        });
+        if (directPage?.id && directPage?.name && directPage?.access_token) {
+          console.info("[FB Discovery] Resolved Page via direct target lookup", {
+            pageId: directPage.id,
+          });
+          return {
+            tokenType: "USER",
+            expiresAt,
+            pages: [
+              {
+                id: String(directPage.id),
+                name: directPage.name,
+                category: directPage.category,
+                pictureUrl: directPage.picture?.data?.url,
+                accessToken: directPage.access_token,
+              },
+            ],
+          };
+        }
+      } catch {
+        // Continue to actionable error below
+      }
+    }
+
     throw new FacebookPageDiscoveryError(
-      "No Facebook Pages were returned from /me/accounts. Grant pages_show_list and select at least one Facebook Page during authorization."
+      "No Facebook Pages were returned from /me/accounts. Ensure your Facebook account is an Admin of the Page (e.g. roadfacing.com), grant pages_show_list, and select the Page during Facebook OAuth."
     );
   } catch (accountsErr) {
     if (accountsErr instanceof FacebookPageDiscoveryError) {
       throw accountsErr;
     }
 
-    // Fallback: if the caller pasted a direct Page Access Token without debug_token credentials,
-    // /me/accounts fails with #100 on Page node. Query /me?fields=id,name,category,picture{url}.
-    try {
-      const pageProfile = await facebookGraphFetch<{
-        id: string;
-        name?: string;
-        category?: string;
-        picture?: { data?: { url?: string } };
-      }>("/me?fields=id,name,category,picture{url}", {
-        headers: { Authorization: `Bearer ${cleanToken}` },
-      });
+    const classified = classifyMetaError(accountsErr);
+    const metaRawMsg =
+      typeof accountsErr === "object" &&
+      accountsErr !== null &&
+      "error" in accountsErr &&
+      (accountsErr as { error?: { message?: string } }).error?.message
+        ? String((accountsErr as { error?: { message?: string } }).error?.message)
+        : classified.description;
 
-      if (pageProfile?.id && pageProfile?.name && pageProfile.category !== undefined) {
-        if (appId && String(pageProfile.id) === appId) {
+    console.warn("[FB Discovery] /me/accounts failed", {
+      category: classified.category,
+      rawCode: classified.rawCode,
+      detectedType,
+      meNodeType: meMeta?.nodeType || "unknown",
+      meIdMatchesRequestedPage: Boolean(
+        options.requestedPageId?.trim() && meMeta?.id === options.requestedPageId.trim()
+      ),
+    });
+
+    // If /me/accounts failed with (#100) nonexistent field (accounts), verify whether this token
+    // is actually a Page token whose optional metadata fields were restricted
+    const isMissingAccountsField =
+      /\(accounts\)/i.test(metaRawMsg) ||
+      /nonexisting field \(accounts\)|nonexistent field \(accounts\)/i.test(metaRawMsg);
+
+    if (isMissingAccountsField) {
+      const probe = meMeta || (await fetchMeNodeMetadata(cleanToken));
+      if (probe.nodeType === "ig_user" || probe.username || probe.accountType) {
+        throw new FacebookPageDiscoveryError(
+          "This token belongs to an Instagram account node rather than a Facebook User or Page. Connect it under Integrations > Instagram Accounts, or use Facebook OAuth / a Facebook Page Access Token."
+        );
+      }
+      if (
+        probe.id &&
+        probe.name &&
+        (probe.nodeType === "page" ||
+          probe.category !== undefined ||
+          (options.requestedPageId?.trim() && probe.id === options.requestedPageId.trim()) ||
+          (debugProfileId && probe.id === debugProfileId))
+      ) {
+        if (appId && probe.id === appId) {
           throw new FacebookPageDiscoveryError(
-            `Identifier conflict: ${pageProfile.id} is your Meta App ID, not a Facebook Page ID.`
+            `Identifier conflict: ${probe.id} is your Meta App ID, not a Facebook Page ID.`
           );
         }
         return {
@@ -241,10 +508,10 @@ export async function discoverFacebookPages(
           expiresAt,
           pages: [
             {
-              id: String(pageProfile.id),
-              name: pageProfile.name,
-              category: pageProfile.category,
-              pictureUrl: pageProfile.picture?.data?.url,
+              id: String(probe.id),
+              name: probe.name,
+              category: probe.category,
+              pictureUrl: probe.pictureUrl,
               accessToken: cleanToken,
             },
           ],
@@ -252,15 +519,11 @@ export async function discoverFacebookPages(
       }
 
       throw new FacebookPageDiscoveryError(
-        "This token belongs to a Facebook User without a selected Page Token or pages_show_list permission. Generate a Page Access Token or authorize via Facebook OAuth."
+        `Facebook Graph API returned (#100) on /me/accounts (resolved node type: ${probe.nodeType || "unknown"}). Verify you pasted a Facebook Page Access Token (for Page ${options.requestedPageId || "ID"}) or authorized via Facebook Login OAuth using your main Meta App ID/Secret (not an Instagram App ID/Token).`
       );
-    } catch (fallbackErr) {
-      if (fallbackErr instanceof FacebookPageDiscoveryError) {
-        throw fallbackErr;
-      }
-      const classified = classifyMetaError(accountsErr);
-      throw new FacebookPageDiscoveryError(`${classified.title}: ${classified.description}`);
     }
+
+    throw new FacebookPageDiscoveryError(`${classified.title}: ${classified.description}`);
   }
 }
 
@@ -399,9 +662,19 @@ export async function validateFacebookPagePermissions(
   const missingScopes: string[] = [];
 
   try {
-    await facebookGraphFetch(`/${encodeURIComponent(pageId)}?fields=id,name,category`, {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
+    try {
+      await facebookGraphFetch(`/${encodeURIComponent(pageId)}?fields=id,name,category`, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+    } catch (richPageErr) {
+      const richClass = classifyMetaError(richPageErr);
+      if (richClass.category === "EXPIRED_TOKEN" || richClass.category === "INVALID_TOKEN") {
+        throw richPageErr;
+      }
+      await facebookGraphFetch(`/${encodeURIComponent(pageId)}?fields=id,name`, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+    }
     probedScopes.add("pages_show_list");
   } catch (err) {
     const classified = classifyMetaError(err);

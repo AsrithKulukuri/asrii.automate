@@ -108,7 +108,9 @@ export async function connectFacebookPageWithToken(params: {
   } else {
     let discovery;
     try {
-      discovery = await discoverFacebookPages(cleanToken);
+      discovery = await discoverFacebookPages(cleanToken, {
+        requestedPageId: params.requestedPageId,
+      });
     } catch (err) {
       if (err instanceof FacebookPageDiscoveryError) {
         throw new FacebookConnectionError(err.message, err.statusCode, err.details);

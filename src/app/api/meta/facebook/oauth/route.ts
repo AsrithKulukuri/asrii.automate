@@ -38,6 +38,11 @@ export async function GET(request: NextRequest) {
     state,
   });
 
+  console.info("[FB OAuth] Initiating Facebook authorization", {
+    redirectUri,
+    hasExplicitFacebookAppId: Boolean(process.env.FACEBOOK_APP_ID?.trim()),
+  });
+
   const response = NextResponse.redirect(authorizeUrl);
   response.cookies.set("asrii_fb_oauth_state", state, {
     path: "/",

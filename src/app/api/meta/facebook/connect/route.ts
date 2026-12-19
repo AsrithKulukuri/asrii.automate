@@ -73,40 +73,68 @@ export async function POST(request: NextRequest) {
     const reqId = typeof pageId === "string" && pageId.trim() ? pageId.trim() : undefined;
     const reqName = typeof pageName === "string" && pageName.trim() ? pageName.trim() : undefined;
 
+    const discovery = await discoverFacebookPages(accessToken.trim(), {
+      requestedPageId: reqId,
+    });
+
     // If caller supplied a User Token granting access to multiple Pages without specifying one,
     // allow safe interactive Page Selection without exposing Page tokens to the client.
-    if (!reqId && !reqName) {
-      const discovery = await discoverFacebookPages(accessToken.trim());
-      if (discovery.pages.length > 1) {
-        const encryptedPending = encryptToken(
-          JSON.stringify({ pages: discovery.pages, createdAt: Date.now() })
+    if (!reqId && !reqName && discovery.pages.length > 1) {
+      const encryptedPending = encryptToken(
+        JSON.stringify({ pages: discovery.pages, createdAt: Date.now() })
+      );
+      const res = NextResponse.json({
+        requiresPageSelection: true,
+        pages: discovery.pages.map((p) => ({
+          id: p.id,
+          name: p.name,
+          category: p.category,
+          pictureUrl: p.pictureUrl,
+        })),
+      });
+      res.cookies.set("asrii_fb_pending_pages", JSON.stringify(encryptedPending), {
+        path: "/",
+        httpOnly: true,
+        sameSite: "lax",
+        secure: process.env.NODE_ENV === "production",
+        maxAge: 60 * 10,
+      });
+      return res;
+    }
+
+    let matchedPage = discovery.pages[0];
+    if (reqId) {
+      const exact = discovery.pages.find((p) => p.id === reqId);
+      if (!exact) {
+        return NextResponse.json(
+          {
+            error: `Page ID mismatch: token returned ${discovery.pages
+              .map((p) => `${p.name} (${p.id})`)
+              .join(", ")}, not Page ID ${reqId}.`,
+          },
+          { status: 400 }
         );
-        const res = NextResponse.json({
-          requiresPageSelection: true,
-          pages: discovery.pages.map((p) => ({
-            id: p.id,
-            name: p.name,
-            category: p.category,
-            pictureUrl: p.pictureUrl,
-          })),
-        });
-        res.cookies.set("asrii_fb_pending_pages", JSON.stringify(encryptedPending), {
-          path: "/",
-          httpOnly: true,
-          sameSite: "lax",
-          secure: process.env.NODE_ENV === "production",
-          maxAge: 60 * 10,
-        });
-        return res;
       }
+      matchedPage = exact;
+    } else if (reqName) {
+      const byName = discovery.pages.find((p) => p.name.toLowerCase() === reqName.toLowerCase());
+      if (!byName) {
+        return NextResponse.json(
+          { error: `Page name mismatch: token did not grant access to "${reqName}".` },
+          { status: 400 }
+        );
+      }
+      matchedPage = byName;
     }
 
     const result = await connectFacebookPageWithToken({
       workspaceId: user.workspaceId,
       userId: user.id,
-      accessToken,
+      accessToken: matchedPage.accessToken || accessToken,
+      preDiscoveredPage: matchedPage,
       requestedPageId: reqId,
       requestedPageName: reqName,
+      expiresAt: discovery.expiresAt,
       isDeveloperToken: body.isDeveloperToken !== false,
     });
 
